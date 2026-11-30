@@ -455,6 +455,13 @@ mod tests {
             validate_structured_text("message", source, source.trim_end_matches('\'')).is_err()
         );
 
+        let source = "Students' guides use https://example.test/items?$filter=Color%20eq%20'Red'";
+        let french = "Les guides utilisent https://example.test/items?$filter=Color%20eq%20'Red'";
+        assert!(validate_structured_text("message", source, french).is_ok());
+        assert!(
+            validate_structured_text("message", source, source.trim_end_matches('\'')).is_err()
+        );
+
         let source = "See *'https://example.test/alerts!'* now.";
         let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
         assert!(validate_structured_text("message", source, valid).is_ok());

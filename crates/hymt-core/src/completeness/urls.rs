@@ -226,8 +226,9 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
     let mut previous = None;
     let mut characters = prose.char_indices().peekable();
     while let Some((_, character)) = characters.next() {
+        let follows_word = previous.is_some_and(is_word_letter);
         let is_apostrophe = matches!(character, '\'' | '’')
-            && previous.is_some_and(is_word_letter)
+            && follows_word
             && characters.peek().is_some_and(|&(index, next)| {
                 is_word_letter(next)
                     || (character == '’'
@@ -239,7 +240,8 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
         if is_apostrophe {
             continue;
         }
-        if !close_quote(surrounding, character) {
+        // A straight quote after a word can only close an existing frame.
+        if !close_quote(surrounding, character) && (character != '\'' || !follows_word) {
             let endings = quote_endings(character);
             if !endings.is_empty() {
                 surrounding.push(endings);
