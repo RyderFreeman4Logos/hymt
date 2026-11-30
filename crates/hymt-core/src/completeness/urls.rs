@@ -16,21 +16,10 @@ pub fn preserved_url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// URL ranges in a structured string, including path punctuation inside an
-/// explicit pair of quotes. Recognized source addresses can resolve ambiguous
-/// closing apostrophes in the translation. Bare prose keeps its normal rules.
-pub fn structured_url_ranges(
-    text: &str,
-    recognizes_url: impl Fn(&str) -> bool,
-) -> Vec<std::ops::Range<usize>> {
+/// explicit pair of quotes. Bare prose keeps its normal punctuation rules.
+pub fn structured_url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let boundaries = markdown_boundaries(text, &mut |_, _| {});
-    scan_url_ranges(
-        text,
-        &boundaries,
-        true,
-        &recognizes_url,
-        &mut |_, _| {},
-        |_| {},
-    )
+    scan_url_ranges(text, &boundaries, true, &mut |_, _| {}, |_| {})
 }
 
 #[derive(Clone, Copy)]
@@ -46,14 +35,13 @@ fn preserved_url_ranges_with_scan(
     mut scanned: impl FnMut(UrlScanStep, usize),
 ) -> Vec<std::ops::Range<usize>> {
     let boundaries = markdown_boundaries(text, &mut scanned);
-    scan_url_ranges(text, &boundaries, false, &|_| false, &mut scanned, |_| {})
+    scan_url_ranges(text, &boundaries, false, &mut scanned, |_| {})
 }
 
 fn scan_url_ranges(
     text: &str,
     boundaries: &[(usize, Option<usize>)],
     allow_quoted_urls: bool,
-    recognizes_url: &impl Fn(&str) -> bool,
     scanned: &mut impl FnMut(UrlScanStep, usize),
     mut candidate_end: impl FnMut(usize),
 ) -> Vec<std::ops::Range<usize>> {
@@ -74,7 +62,6 @@ fn scan_url_ranges(
         let mut end = text.len();
         let mut retained_end = start;
         let mut attached_quote = None;
-        let mut recognized_quote = None;
         // Each kind has its own balance; accepted URLs need not be properly nested.
         let mut balances = [0usize; 4];
         'candidate: for (relative, character) in text[start..].char_indices() {
@@ -92,6 +79,7 @@ fn scan_url_ranges(
             if let Some((quote_end, quote_boundary)) = attached_quote.filter(|_| {
                 closing_quote(Some(character)).is_some_and(|closing| closing != character)
                     || starts_quoted_url(&text[index..])
+                    || starts_single_quoted_label(&text[index..])
             }) {
                 // A new quoted phrase owns its own scan.
                 end = quote_end;
@@ -121,9 +109,6 @@ fn scan_url_ranges(
                 // A single quote before unspaced prose is ambiguous until the
                 // end of the candidate. Earlier matches might be path bytes.
                 attached_quote = Some((index, boundary));
-                if recognizes_url(&text[start..index]) {
-                    recognized_quote = attached_quote;
-                }
             }
             let delimiter = match character {
                 '(' | ')' => Some((0, character == ')')),
@@ -150,7 +135,8 @@ fn scan_url_ranges(
             }
         }
         if let Some(quote) = end_quote {
-            if text[end..].trim_start().starts_with(quote) {
+            let tail = text[end..].trim_start();
+            if tail.starts_with(quote) && !starts_quoted_url(tail) {
                 retained_end = end;
             } else if matches!(quote, '\'' | '’') {
                 // A Markdown or full-width boundary can fall right after the quote.
@@ -163,13 +149,6 @@ fn scan_url_ranges(
                     retained_end = end;
                 }
             }
-        }
-        if let Some((quote_end, quote_boundary)) =
-            recognized_quote.filter(|_| !recognizes_url(&text[start..retained_end]))
-        {
-            end = quote_end;
-            boundary = quote_boundary;
-            retained_end = end;
         }
         if retained_end > start {
             urls.push(start..retained_end);
@@ -209,6 +188,24 @@ fn starts_quoted_url(text: &str) -> bool {
     let mut characters = text.chars();
     closing_quote(characters.next()).is_some()
         && starts_url_scheme(characters.as_str().trim_start().as_bytes())
+}
+
+fn starts_single_quoted_label(text: &str) -> bool {
+    let Some(opened) = text.strip_prefix('\'') else {
+        return false;
+    };
+    let Some(end) = opened.find('\'') else {
+        return false;
+    };
+    let label = &opened[..end];
+    // A complete later phrase resolves an ambiguous ASCII apostrophe. URL
+    // syntax in the phrase or a new URL after its quote takes precedence.
+    !starts_quoted_url(&opened[end..])
+        && !label.contains(['\r', '\n'])
+        && label.chars().any(char::is_alphabetic)
+        && label
+            .chars()
+            .all(|character| character.is_alphanumeric() || character.is_whitespace())
 }
 
 fn markdown_boundaries(
@@ -268,9 +265,7 @@ fn markdown_boundaries(
         .iter()
         .filter_map(|&(offset, opening)| opening.is_none().then_some(offset))
         .collect();
-    scan_url_ranges(text, &boundaries, false, &|_| false, scanned, |end| {
-        stops.push(end);
-    });
+    scan_url_ranges(text, &boundaries, false, scanned, |end| stops.push(end));
     stops.sort_unstable();
     stops.dedup();
     let mut stop = stops.len();
@@ -368,7 +363,7 @@ mod tests {
             "Read *‘ https://example.test/g! ’* now. ",
             "Finally visit https://example.test/d!"
         );
-        let urls: Vec<_> = structured_url_ranges(source, |_| false)
+        let urls: Vec<_> = structured_url_ranges(source)
             .into_iter()
             .map(|span| &source[span])
             .collect();
