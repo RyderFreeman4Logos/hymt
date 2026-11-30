@@ -1555,7 +1555,11 @@ async fn run_man(
     if args.args.is_empty() {
         anyhow::bail!("man page name is required");
     }
-    let segmenter = make_segmenter(config)?;
+    let segmenter = if args.original {
+        Segmenter::fallback()
+    } else {
+        make_segmenter(config)?
+    };
     let history = HistoryDB::default();
     let client = make_client_with_concurrency(config, concurrency_override, cache)?;
     let str_args: Vec<&str> = args.args.iter().map(String::as_str).collect();
@@ -1588,7 +1592,11 @@ async fn run_info(
     if args.args.is_empty() {
         anyhow::bail!("info topic is required");
     }
-    let segmenter = make_segmenter(config)?;
+    let segmenter = if args.original {
+        Segmenter::fallback()
+    } else {
+        make_segmenter(config)?
+    };
     let history = HistoryDB::default();
     let client = make_client_with_concurrency(config, concurrency_override, cache)?;
     let str_args: Vec<&str> = args.args.iter().map(String::as_str).collect();

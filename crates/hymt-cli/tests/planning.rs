@@ -42,6 +42,36 @@ fn assert_plan_rejected(output: &std::process::Output) {
     );
 }
 
+#[tokio::test]
+async fn original_manuals_do_not_bootstrap_a_tokenizer() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    for name in ["man", "info"] {
+        let home = TestHome::new();
+        let executable = home.0.join(name);
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nprintf 'original %s\\n' \"$1\"\nexit 17\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = tokio::process::Command::from(home.command());
+        command
+            .env("PATH", &home.0)
+            .env("HF_HOME", home.0.join("hub"))
+            .args([name, "--original", "synthetic"])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(8), command.output())
+            .await
+            .expect("original manual passthrough did not finish")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(17));
+        assert_eq!(output.stdout, b"original synthetic\n");
+        assert!(!home.0.join(".cache/hymt/tokenizer").exists());
+    }
+}
+
 #[test]
 fn unsupported_plan_rejects_before_config_or_state_access() {
     let commands: &[&[&str]] = &[
