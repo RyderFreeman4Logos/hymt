@@ -8,6 +8,7 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
+use hymt_core::runtime::matches_hy_mt3_llama_cpp_build;
 use hymt_core::templates::{build_prompt, PromptOpts, TemplateType};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -18,6 +19,8 @@ use crate::model::{
     HostMetadata, MetricSummary, ReproducibilityMetadata, RunRecord, SamplerVariant,
     SystemDefinition, SystemMetadata, SystemsConfig, TimingMetrics,
 };
+
+const DIRECT_CACHE_METHOD: &str = "direct backend; Cache-Control: no-store, X-Hymt-Cache-Bypass, unique run header, and llama.cpp cache_prompt=false";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -652,7 +655,7 @@ async fn live_system_metadata(
     if let Some(definition) = pinned_definition {
         validate_canonical_report(definition, &metadata)?;
     } else {
-        validate_pinned_runtime(system, metadata.resolved_props.as_ref())?;
+        validate_pinned_runtime(system, metadata.resolved_props.as_ref(), false)?;
     }
     if let Ok(response) = client
         .get(format!("{base}/v1/models"))
@@ -708,7 +711,13 @@ async fn live_system_metadata(
                             bail!("system {} requested and runtime names identify different model rows", system.id);
                         }
                     }
-                    metadata.advertised_models = Some(selected.clone());
+                    metadata.advertised_models = Some(
+                        selected
+                            .iter()
+                            .filter(|name| unique_names(name).is_ok())
+                            .cloned()
+                            .collect(),
+                    );
                 }
             }
         }
@@ -717,7 +726,11 @@ async fn live_system_metadata(
     Ok(metadata)
 }
 
-fn validate_pinned_runtime(system: &SystemDefinition, props: Option<&Value>) -> Result<()> {
+fn validate_pinned_runtime(
+    system: &SystemDefinition,
+    props: Option<&Value>,
+    require_exact_build: bool,
+) -> Result<()> {
     let Some(pinned) = &system.pinned_model else {
         return Ok(());
     };
@@ -736,7 +749,12 @@ fn validate_pinned_runtime(system: &SystemDefinition, props: Option<&Value>) -> 
             system.id
         );
     }
-    if !runtime_build_matches(props, &pinned.backend_version) {
+    let build_matches = if require_exact_build {
+        matches_hy_mt3_llama_cpp_build(props)
+    } else {
+        runtime_build_matches(props, &pinned.backend_version)
+    };
+    if !build_matches {
         bail!(
             "system {} /props build does not match the pinned backend commit",
             system.id
@@ -786,7 +804,7 @@ fn validate_canonical_report(system: &SystemDefinition, metadata: &SystemMetadat
             .cloned()
     })?;
     let props = metadata.resolved_props.as_ref();
-    validate_pinned_runtime(system, props)?;
+    validate_pinned_runtime(system, props, true)?;
     if system.pinned_model.is_some() {
         let params = props.and_then(|value| value.pointer("/default_generation_settings/params"));
         let sampler = |field| params.and_then(|value| value.get(field));
@@ -994,7 +1012,7 @@ fn reproducibility_metadata(
         prompt_schema_version: corpus.prompt_schema_version.clone(),
         cache: CacheMetadata {
             status: "disabled".into(),
-            method: "direct backend; Cache-Control: no-store, X-Hymt-Cache-Bypass, unique run header, and llama.cpp cache_prompt=false".into(),
+            method: DIRECT_CACHE_METHOD.into(),
         },
         host: host_metadata(),
         systems: systems
@@ -1485,6 +1503,12 @@ pub fn compare_benchmarks(
     let baseline_identity = comparison_identity(&baseline, baseline_system)?;
     let candidate_identity = comparison_identity(&candidate, candidate_system)?;
     if candidate.metadata.mode == "live" {
+        for (label, report) in [("baseline", &baseline), ("candidate", &candidate)] {
+            let cache = &report.metadata.cache;
+            if cache.status != "disabled" || cache.method != DIRECT_CACHE_METHOD {
+                bail!("live {label} report must attest direct backend acquisition with cache disabled");
+            }
+        }
         let canonical = canonical_systems()?;
         for system in [baseline_identity, candidate_identity] {
             if let Some(definition) = canonical
@@ -1597,19 +1621,39 @@ fn service_defaults_summary(
         if record.error.is_some() {
             bail!("example {} failed for {system_id}", record.example_id);
         }
-        if report.metadata.mode == "live"
-            && !record
-                .timing
-                .latency_ms
-                .is_some_and(|latency| latency.is_finite() && latency > 0.0)
-        {
-            bail!(
-                "example {} lacks a valid full-response latency for {system_id}",
-                record.example_id
-            );
-        }
         validate_finish_reason(record.finish_reason.as_deref())?;
         let mut record = record.clone();
+        if report.metadata.mode == "live" {
+            let latency = record
+                .timing
+                .latency_ms
+                .filter(|latency| latency.is_finite() && *latency > 0.0)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "example {} lacks a valid full-response latency for {system_id}",
+                        record.example_id
+                    )
+                })?;
+            let first_token = record.timing.first_token_latency_ms;
+            if first_token.is_some_and(|value| !value.is_finite() || value < 0.0 || value > latency)
+            {
+                bail!(
+                    "example {} has an invalid first-token latency for {system_id}",
+                    record.example_id
+                );
+            }
+            record.timing = timing_for(&record.output, latency, first_token);
+            if record
+                .timing
+                .throughput_chars_per_second
+                .is_none_or(|value| !value.is_finite())
+            {
+                bail!(
+                    "example {} exceeds the throughput range for {system_id}",
+                    record.example_id
+                );
+            }
+        }
         record.metrics = score_example(example, &record.output, record.finish_reason.as_deref());
         selected.push(record);
     }
@@ -1619,9 +1663,22 @@ fn service_defaults_summary(
             expected.len()
         );
     }
-    summarize(&selected, corpus)
+    let summary = summarize(&selected, corpus)
         .pop()
-        .ok_or_else(|| anyhow!("no service-defaults summary for {system_id}"))
+        .ok_or_else(|| anyhow!("no service-defaults summary for {system_id}"))?;
+    if report.metadata.mode == "live"
+        && [
+            summary.latency_p50_ms,
+            summary.first_token_latency_p50_ms,
+            summary.throughput_chars_per_second,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        bail!("service-defaults summary exceeds the timing range for {system_id}");
+    }
+    Ok(summary)
 }
 
 fn comparison_side(
@@ -1629,12 +1686,16 @@ fn comparison_side(
     identity: &SystemMetadata,
     summary: &MetricSummary,
 ) -> Value {
-    json!({
+    let mut side = json!({
         "run_id": report.metadata.run_id,
         "benchmark_commit": report.metadata.benchmark_commit,
         "identity": identity,
         "summary": summary,
-    })
+    });
+    if report.metadata.mode == "live" {
+        side["cache"] = json!(report.metadata.cache);
+    }
+    side
 }
 
 fn comparison_identity<'a>(
@@ -1862,14 +1923,6 @@ mod tests {
 
     #[tokio::test]
     async fn live_metadata_checks_optional_advertised_model_ids() {
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let systems = load_systems(&repo.join("benchmarks/systems.toml")).unwrap();
-        let system = systems
-            .systems
-            .iter()
-            .find(|system| system.id == "llama-cpp-q6-k")
-            .unwrap();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let requested = "/models/Hy-MT2-7B.i1-Q6_K.gguf";
         for (props, models, expected, names) in [
             (
@@ -1948,37 +2001,7 @@ mod tests {
                 None,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!(
-                "http://{}/v1/chat/completions",
-                listener.local_addr().unwrap()
-            );
-            let (metadata, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(
-                    live_system_metadata(&client, system, None, &endpoint, requested),
-                    async {
-                        for path in ["/props", "/v1/models"] {
-                            let (mut socket, _) = listener.accept().await.unwrap();
-                            let mut reader = BufReader::new(&mut socket);
-                            let mut line = String::new();
-                            reader.read_line(&mut line).await.unwrap();
-                            assert!(line.starts_with(&format!("GET {path} ")));
-                            loop {
-                                line.clear();
-                                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
-                            }
-                            let (status, body) = if path == "/props" {
-                                ("200 OK", props.to_string())
-                            } else if let Some(models) = &models {
-                                ("200 OK", models.to_string())
-                            } else {
-                                ("404 Not Found", "{}".to_owned())
-                            };
-                            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                        }
-                    }
-                )
-            }).await.unwrap();
+            let metadata = wire_catalog(&props, models.as_ref(), requested).await;
             assert_eq!(
                 metadata.is_ok(),
                 expected,
@@ -1994,6 +2017,57 @@ mod tests {
                 validate_advertised_model(&restored).unwrap();
             }
         }
+    }
+
+    async fn wire_catalog(
+        props: &Value,
+        models: Option<&Value>,
+        requested: &str,
+    ) -> Result<SystemMetadata> {
+        let systems = canonical_systems().unwrap();
+        let system = systems
+            .systems
+            .iter()
+            .find(|system| system.id == "llama-cpp-q6-k")
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (metadata, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                live_system_metadata(&client, system, None, &endpoint, requested),
+                async {
+                    for (path, body) in [("/props", Some(props)), ("/v1/models", models)] {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut reader = BufReader::new(&mut socket);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await.unwrap();
+                        assert!(line.starts_with(&format!("GET {path} ")));
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let (status, body) = match body {
+                            Some(body) => ("200 OK", body.to_string()),
+                            None => ("404 Not Found", "{}".to_owned()),
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                }
+            )
+        })
+        .await
+        .unwrap();
+        metadata
     }
 
     #[test]
@@ -2045,6 +2119,7 @@ mod tests {
     }
 
     async fn wire_completion(
+        identity: Option<&SystemMetadata>,
         headers: &str,
         body: &str,
     ) -> (Result<LiveResponse>, (HashMap<String, String>, Value)) {
@@ -2069,17 +2144,15 @@ mod tests {
                         .find(|system| system.id == "llama-cpp-q6-k")
                         .unwrap();
                     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-                    let mut identity = system_metadata(system, true, None);
-                    identity.model = Some("test-model".into());
-                    identity.advertised_models =
-                        Some(vec!["test-model".into(), "test-alias".into()]);
+                    let mut fallback = system_metadata(system, true, None);
+                    fallback.model = Some("test-model".into());
                     execute_request(
                         &client,
                         system,
                         &system.sampler_variants[0],
                         &corpus.examples[0],
                         &endpoint,
-                        &identity,
+                        identity.unwrap_or(&fallback),
                         "test-run",
                     )
                     .await
@@ -2110,7 +2183,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_requests_bypass_proxy_and_reject_proxied_measurements() {
-        let (result, (headers, body)) = wire_completion("X-Hymt-Cache: BYPASS\r\n", "").await;
+        let (result, (headers, body)) = wire_completion(None, "X-Hymt-Cache: BYPASS\r\n", "").await;
         assert!(matches!(result, Err(error) if error.to_string().contains("direct backend")));
         assert_eq!(headers["cache-control"], "no-store");
         assert_eq!(headers["x-hymt-cache-bypass"], "1");
@@ -2122,6 +2195,16 @@ mod tests {
 
     #[tokio::test]
     async fn live_completions_reject_models_other_than_selected_identity() {
+        let identity = wire_catalog(
+            &json!({"model_alias": "test-model"}),
+            Some(&json!({"data": [
+                {"id": "test-model", "aliases": ["test-alias", "shared"]},
+                {"id": "another-model", "aliases": ["shared"]}
+            ]})),
+            "test-model",
+        )
+        .await
+        .unwrap();
         let completion =
             r#""choices":[{"message":{"content":"translated"},"finish_reason":"stop"}]"#;
         let first_event =
@@ -2131,6 +2214,7 @@ mod tests {
             (None, true),
             (Some("test-model"), true),
             (Some("test-alias"), true),
+            (Some("shared"), false),
             (Some("wrong"), false),
         ];
         for (model, expected) in responses {
@@ -2138,7 +2222,8 @@ mod tests {
                 Some(model) => format!("{{\"model\":\"{model}\",{completion}}}"),
                 None => format!("{{{completion}}}"),
             };
-            let (result, _) = wire_completion("Content-Type: application/json\r\n", &json).await;
+            let (result, _) =
+                wire_completion(Some(&identity), "Content-Type: application/json\r\n", &json).await;
             if result.is_ok() != expected {
                 unexpected.push(format!("buffered model={model:?}"));
             }
@@ -2150,7 +2235,8 @@ mod tests {
             let sse = format!(
                 "{first_event}data: {{{model_field}\"choices\":[{{\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
             );
-            let (result, _) = wire_completion("Content-Type: text/event-stream\r\n", &sse).await;
+            let (result, _) =
+                wire_completion(Some(&identity), "Content-Type: text/event-stream\r\n", &sse).await;
             if result.is_ok() != expected {
                 unexpected.push(format!("later stream model={model:?}"));
             }

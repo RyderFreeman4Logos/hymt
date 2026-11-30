@@ -394,6 +394,74 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
             admitted.push(format!("latency={latency:?}"));
         }
     }
+    for (status, method) in [
+        ("enabled", baseline.metadata.cache.method.as_str()),
+        (
+            "disabled",
+            "no HyMT cache client; Cache-Control: no-store and unique run header",
+        ),
+    ] {
+        let mut changed_baseline = baseline.clone();
+        let mut changed_candidate = candidate.clone();
+        for changed in [&mut changed_baseline, &mut changed_candidate] {
+            changed.metadata.cache.status = status.into();
+            changed.metadata.cache.method = method.into();
+        }
+        if compare(&changed_baseline, &candidate).is_ok() {
+            admitted.push(format!("baseline cache {status}: {method}"));
+        }
+        if compare(&baseline, &changed_candidate).is_ok() {
+            admitted.push(format!("candidate cache {status}: {method}"));
+        }
+    }
+    for first_token in [-1.0, 25.1] {
+        let mut changed = candidate.clone();
+        changed
+            .records
+            .last_mut()
+            .unwrap()
+            .timing
+            .first_token_latency_ms = Some(first_token);
+        if compare(&baseline, &changed).is_ok() {
+            admitted.push(format!("first-token latency={first_token}"));
+        }
+    }
+    let mut changed = candidate.clone();
+    changed.records.last_mut().unwrap().timing.latency_ms = Some(f64::from_bits(1));
+    if compare(&baseline, &changed).is_ok() {
+        admitted.push("unrepresentable throughput".into());
+    }
+    for stored in [None, Some(999_999.0)] {
+        let mut changed = candidate.clone();
+        let slow = changed.records.last_mut().unwrap();
+        slow.output = "雨🙂".into();
+        slow.timing.latency_ms = Some(1000.0);
+        slow.timing.first_token_latency_ms = Some(0.0);
+        slow.timing.throughput_chars_per_second = stored;
+        let expected = changed
+            .records
+            .iter()
+            .map(|row| row.output.chars().count() as f64 * 1000.0 / row.timing.latency_ms.unwrap())
+            .sum::<f64>()
+            / changed.records.len() as f64;
+        let checked = compare(&baseline, &changed).unwrap();
+        let summary = &checked["candidate"]["summary"];
+        assert_eq!(summary["first_token_latency_p50_ms"], 0.0);
+        if !summary["throughput_chars_per_second"]
+            .as_f64()
+            .is_some_and(|actual| (actual - expected).abs() < 1e-10)
+        {
+            admitted.push(format!("stored throughput={stored:?}"));
+        }
+    }
+    for (side, expected) in [
+        ("baseline", &baseline.metadata.cache),
+        ("candidate", &candidate.metadata.cache),
+    ] {
+        if comparison[side]["cache"] != serde_json::to_value(expected).unwrap() {
+            admitted.push(format!("missing {side} cache proof"));
+        }
+    }
     assert!(
         admitted.is_empty(),
         "unsupported live evidence was admitted: {admitted:?}"
@@ -461,7 +529,9 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
     candidate.metadata.mode = "mock".into();
     baseline.metadata.systems[0].model_revision = Some("ab".into());
     candidate.metadata.systems[0].model_revision = Some("AB".into());
-    assert!(compare(&baseline, &candidate).is_ok());
+    let mock_comparison = compare(&baseline, &candidate).unwrap();
+    assert!(mock_comparison["baseline"].get("cache").is_none());
+    assert!(mock_comparison["candidate"].get("cache").is_none());
 }
 
 #[test]
@@ -600,6 +670,16 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
         if compare(&absent).is_ok() {
             admitted.push("default_generation_settings");
         }
+        for (field, value) in [("build_info", "b1-074f1f3-dirty"), ("build", "b1-deadbee")] {
+            let mut changed = candidate.clone();
+            changed["metadata"]["systems"][0]["resolved_props"][field] = value.into();
+            if compare(&changed).is_ok() {
+                admitted.push(field);
+            }
+        }
+        let mut matching_build = candidate.clone();
+        matching_build["metadata"]["systems"][0]["resolved_props"]["build"] = "b1-074f1f3".into();
+        assert!(compare(&matching_build).is_ok(), "{id}: matching build");
         for (field, value) in [
             ("temperature", serde_json::json!(0.8)),
             ("top_k", serde_json::json!(40)),
@@ -617,7 +697,7 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
         }
         assert!(
             admitted.is_empty(),
-            "{id}: unsupported sampler evidence admitted: {admitted:?}"
+            "{id}: unsupported runtime evidence admitted: {admitted:?}"
         );
         for (field, value) in [
             ("model", serde_json::json!("invented-model")),

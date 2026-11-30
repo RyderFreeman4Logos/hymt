@@ -86,6 +86,19 @@ pub struct BackendRuntimeInfo {
     pub server_identity: Option<String>,
 }
 
+/// Check the exact llama.cpp build fields required for Hy-MT3 runtime evidence.
+pub fn matches_hy_mt3_llama_cpp_build(props: &Value) -> bool {
+    let Some(expected) = ModelProfile::HyMt3_7b.llama_cpp_runtime_build() else {
+        return false;
+    };
+    // Both fields describe the same executable. Check the raw values before
+    // the generic parser can select one field and discard a contradiction.
+    props.get("build_info").and_then(Value::as_str) == Some(expected)
+        && props
+            .get("build")
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(expected))
+}
+
 impl BackendRuntimeInfo {
     /// Create an honest failure result without fabricating endpoint metadata.
     pub fn unverified(
@@ -185,19 +198,12 @@ impl BackendRuntimeInfo {
             model_metadata.insert("model_path".into(), path.into());
         }
         let mt3 = ModelProfile::HyMt3_7b;
-        // Strict MT3 evidence requires the captured raw fields, independent of
-        // generic parser precedence. `build` describes the same executable as
-        // `build_info`, so an explicit non-null value must agree. In contrast,
         // `model` can be a path and need not equal the announced `model_alias`.
         if object
             .get("model_alias")
             .and_then(Value::as_str)
             .is_some_and(|alias| mt3.gguf_sha256(alias).is_some())
-            && object.get("build_info").and_then(Value::as_str) == mt3.llama_cpp_runtime_build()
-            && object
-                .get("build")
-                .filter(|value| !value.is_null())
-                .is_none_or(|value| value.as_str() == mt3.llama_cpp_runtime_build())
+            && matches_hy_mt3_llama_cpp_build(props)
             && eos_token.as_deref() == Some("<|eos|>")
             && chat_template.is_some_and(|template| mt3.matches_chat_template(template))
         {
