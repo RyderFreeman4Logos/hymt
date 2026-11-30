@@ -60,6 +60,39 @@ fn wrong_tokenizer_digest_cannot_replace_cached_bytes() {
 
 #[cfg(feature = "tokenizer")]
 #[test]
+fn pinned_hub_snapshot_can_seed_the_tokenizer_offline() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("models--tencent--Hy-MT3-7B");
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs/revision"), "revision").unwrap();
+    let snapshot = repo.join("snapshots/revision");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("tokenizer.json"), b"pinned tokenizer").unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"pinned tokenizer"));
+    let cache = hf_hub::Cache::new(dir.path().into()).repo(hf_hub::Repo::with_revision(
+        "tencent/Hy-MT3-7B".into(),
+        hf_hub::RepoType::Model,
+        "revision".into(),
+    ));
+
+    let bytes = crate::verified_hub_tokenizer(&cache, Some(&expected)).unwrap();
+    let dest = dir.path().join("tokenizer.json");
+    crate::publish_tokenizer(&dest, &bytes, Some(&expected)).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"pinned tokenizer");
+    assert!(crate::verified_hub_tokenizer(&cache, Some("wrong digest")).is_none());
+    std::fs::File::options()
+        .write(true)
+        .open(snapshot.join("tokenizer.json"))
+        .unwrap()
+        .set_len(crate::MAX_TOKENIZER_BYTES + 1)
+        .unwrap();
+    assert!(crate::verified_hub_tokenizer(&cache, None).is_none());
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
 fn tokenizer_download_times_out_on_stalled_body() {
     use std::io::{ErrorKind, Write};
     use std::net::TcpListener;
@@ -76,11 +109,40 @@ fn tokenizer_download_times_out_on_stalled_body() {
         let _ = wait.recv_timeout(Duration::from_secs(3));
     });
 
-    let result = crate::fetch_tokenizer(&url, Duration::from_millis(500));
+    let agent = ureq::builder().timeout(Duration::from_millis(500)).build();
+    let result = crate::read_tokenizer(&agent, &url);
     drop(finished);
     server.join().unwrap();
     assert!(
         matches!(result, Err(crate::SegmentError::Io(error)) if error.kind() == ErrorKind::TimedOut)
+    );
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn tokenizer_deadline_covers_stalled_resolution() {
+    use std::io::ErrorKind;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    let (entered, started) = mpsc::channel::<()>();
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let agent = ureq::builder()
+        .resolver(move |_: &str| {
+            let _ = entered.send(());
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            Err(ErrorKind::ConnectionRefused.into())
+        })
+        .build();
+
+    let result = crate::within_download_deadline(Duration::from_millis(500), move || {
+        crate::read_tokenizer(&agent, "http://tokenizer.invalid/")
+    });
+    let _ = release.send(());
+    assert!(started.try_recv().is_ok());
+    assert!(
+        matches!(result, Err(crate::SegmentError::Download(error)) if error.contains("timed out"))
     );
 }
 

@@ -13,6 +13,8 @@ use hymt_core::model_profile::ModelProfile;
 use tokenizers::Tokenizer as HfTokenizer;
 
 const TOKENIZER_FILENAME: &str = "tokenizer.json";
+#[cfg(feature = "tokenizer")]
+const MAX_TOKENIZER_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Fallback token estimate: ~4 UTF-8 bytes per token (matches Python's _estimate_token_count).
 fn estimate_token_count(text: &str) -> usize {
@@ -58,44 +60,104 @@ pub fn ensure_tokenizer(
         SegmentError::Download("tokenizer cache path has no parent directory".into())
     })?;
     std::fs::create_dir_all(cache_dir)?;
+    let repo = hf_hub::Repo::with_revision(
+        source.repo.to_owned(),
+        hf_hub::RepoType::Model,
+        source.revision.to_owned(),
+    );
+    let expected_sha256 = profile.tokenizer_sha256();
     let bytes = if profile == ModelProfile::HyMt3_7b {
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            source.repo, source.revision, TOKENIZER_FILENAME
-        );
-        fetch_tokenizer(&url, std::time::Duration::from_secs(30))?
+        let cached = if force_download {
+            None
+        } else {
+            verified_hub_tokenizer(&hf_hub::Cache::default().repo(repo), expected_sha256)
+        };
+        match cached {
+            Some(bytes) => bytes,
+            None => {
+                let url = format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    source.repo, source.revision, TOKENIZER_FILENAME
+                );
+                fetch_tokenizer(url)?
+            }
+        }
     } else {
         let api =
             hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
         let downloaded = api
-            .repo(hf_hub::Repo::with_revision(
-                source.repo.to_owned(),
-                hf_hub::RepoType::Model,
-                source.revision.to_owned(),
-            ))
+            .repo(repo)
             .get(TOKENIZER_FILENAME)
             .map_err(|e| SegmentError::Download(e.to_string()))?;
         std::fs::read(downloaded)?
     };
-    publish_tokenizer(&dest, &bytes, profile.tokenizer_sha256())?;
+    publish_tokenizer(&dest, &bytes, expected_sha256)?;
     Ok(dest)
 }
 
 #[cfg(feature = "tokenizer")]
-fn fetch_tokenizer(url: &str, timeout: std::time::Duration) -> Result<Vec<u8>, SegmentError> {
-    use std::io::Read;
+fn verified_hub_tokenizer(
+    cache: &hf_hub::CacheRepo,
+    expected_sha256: Option<&str>,
+) -> Option<Vec<u8>> {
+    let path = cache.get(TOKENIZER_FILENAME)?;
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TOKENIZER_BYTES {
+        return None;
+    }
+    let bytes = bounded_tokenizer_bytes(std::fs::File::open(path).ok()?).ok()?;
+    tokenizer_digest_matches(&bytes, expected_sha256).then_some(bytes)
+}
 
-    let response = ureq::builder()
-        .timeout(timeout)
-        .build()
+#[cfg(feature = "tokenizer")]
+fn fetch_tokenizer(url: String) -> Result<Vec<u8>, SegmentError> {
+    use std::{sync::Mutex, time::Duration};
+
+    // A system resolver can outlive the caller's deadline. Keep at most one such fetch per process.
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let timeout = Duration::from_secs(30);
+    within_download_deadline(timeout, move || {
+        let _guard = DOWNLOAD.try_lock().map_err(|_| {
+            SegmentError::Download("another tokenizer download is in progress".into())
+        })?;
+        read_tokenizer(&ureq::builder().timeout(timeout).build(), &url)
+    })
+}
+
+#[cfg(feature = "tokenizer")]
+fn within_download_deadline(
+    timeout: std::time::Duration,
+    download: impl FnOnce() -> Result<Vec<u8>, SegmentError> + Send + 'static,
+) -> Result<Vec<u8>, SegmentError> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(download());
+    })?;
+    receive.recv_timeout(timeout).map_err(|error| {
+        SegmentError::Download(format!("tokenizer download did not finish: {error}"))
+    })?
+}
+
+#[cfg(feature = "tokenizer")]
+fn read_tokenizer(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, SegmentError> {
+    let response = agent
         .get(url)
         .call()
         .map_err(|error| SegmentError::Download(error.to_string()))?;
+    bounded_tokenizer_bytes(response.into_reader())
+}
+
+#[cfg(feature = "tokenizer")]
+fn bounded_tokenizer_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, SegmentError> {
+    use std::io::Read;
+
     let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(32 * 1024 * 1024)
+    reader
+        .take(MAX_TOKENIZER_BYTES + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TOKENIZER_BYTES {
+        return Err(SegmentError::Download("tokenizer exceeds 32 MiB".into()));
+    }
     Ok(bytes)
 }
 
@@ -105,10 +167,9 @@ fn publish_tokenizer(
     bytes: &[u8],
     expected_sha256: Option<&str>,
 ) -> Result<(), SegmentError> {
-    use sha2::{Digest, Sha256};
     use std::io::Write;
 
-    if expected_sha256.is_some_and(|expected| format!("{:x}", Sha256::digest(bytes)) != expected) {
+    if !tokenizer_digest_matches(bytes, expected_sha256) {
         return Err(SegmentError::Download("tokenizer SHA-256 mismatch".into()));
     }
     let parent = dest.parent().ok_or_else(|| {
@@ -118,6 +179,13 @@ fn publish_tokenizer(
     temp.write_all(bytes)?;
     temp.persist(dest).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(feature = "tokenizer")]
+fn tokenizer_digest_matches(bytes: &[u8], expected_sha256: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+
+    expected_sha256.is_none_or(|expected| format!("{:x}", Sha256::digest(bytes)) == expected)
 }
 
 #[cfg(not(feature = "tokenizer"))]

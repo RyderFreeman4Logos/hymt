@@ -192,7 +192,7 @@ hymt CHANGELOG.md -l fr -o CHANGELOG.fr.md
 
 `zh`、`zh-Hant`、`en`、`fr`、`pt`、`es`、`ja`、`tr`、`ru`、`ar`、`ko`、`th`、`it`、`de`、`vi`、`ms`、`id`、`tl`、`hi`、`pl`、`cs`、`nl`、`km`、`my`、`fa`、`gu`、`ur`、`te`、`mr`、`he`、`bn`、`ta`、`uk`、`bo`、`kk`、`mn`、`ug`以及`yue`。
 
-代码不区分大小写，并将“_”统一转换为“-”：`zh-CN`/`zh_CN`会转换为`zh`，而`zh-TW`/`zh_Hant`则转换为`zh-Hant`。`zh`、`zh-Hant`和`yue`都采用相同的中文类CJK处理方式；Hy-MT2配置文件对所有支持的目标语言也使用同一套规则。
+语言代码不区分大小写，`_` 会归一化为 `-`。`zh-CN` 和 `zh_CN` 对应 `zh`，`zh-TW` 和 `zh_Hant` 对应 `zh-Hant`。`zh`、`zh-Hant` 和 `yue` 共用中文 CJK 处理规则。Hy-MT2 和通用配置支持上面列出的 38 种目标语言。Hy-MT3 7B 增加腾讯模型卡中的 64 种语言，共支持 102 种。上游代码 `zh-TR` 对应内部代码 `zh-Hant` 和文件名后缀 `zh-hant`。
 
 ### 保持流畅的流媒体体验
 
