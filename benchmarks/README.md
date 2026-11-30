@@ -81,6 +81,8 @@ Capture the Hy-MT2 Q4_K_M baseline with `llama-cpp-q4-k-m` for a matched Q4 comp
 
 Live migration comparisons require distinct requested model identities, full upstream Git object IDs (40 or 64 ASCII hexadecimal characters), and GGUF hashes. Object IDs are compared without regard to hexadecimal case; symbolic and abbreviated revisions are insufficient migration evidence. Ordinary live runs retain their existing revision metadata support. Available `/props` names and requested `/v1/models` IDs or aliases must each identify exactly one model row, and it must be the same row; a legacy baseline may omit this runtime evidence. Use the server's advertised ID or unique alias; the ID may be its model path when no alias is configured. Mock comparisons remain independent of live identity attestation.
 
+Saved live reports for the canonical Hy-MT3 system IDs must match the embedded `systems.toml` artifact pins and retain the acquisition-time `/props` alias, filename and build evidence. An alternate systems file cannot redefine these IDs for migration comparison; legacy unpinned baselines keep their existing support.
+
 ## Corpus and metrics
 
 `corpus/v1.json` has more than 50 examples across Chinese↔English prose, additional language pairs, UI text, long prose, terminology/style/context, CLI help, Markdown, JSON/YAML/TOML, mixed-language and multi-segment content, and adversarial repetition/truncation cases. The original `fiction-*` cases cover restrained dialogue, continuity, ambiguous pronouns, world-building terms, mixed language and technical notation. Rerun both generations on this exact corpus revision. Every entry declares:
@@ -106,7 +108,7 @@ COMET/xCOMET is intentionally optional: its model dependencies are not bundled i
 Thresholds are versioned in `decision-gates.toml` and evaluated for every system/sampler summary:
 
 1. complete request coverage for every selected system/sampler; any live backend request error fails the run's quality gates;
-2. absolute chrF and optional same-system/sampler baseline regression;
+2. absolute chrF and optional same-system/sampler baseline regression, requiring comparable chrF for every selected group (larger archives may supply a complete selected subset);
 3. exact preservation, parse success, truncation/completeness, and residue ceilings;
 4. Q4_K_M chrF tradeoff against Q6_K (and Q4 throughput ratio when live measurements exist);
 5. sampler compatibility: max chrF spread, preservation floor, and truncation ceiling for service defaults, min-p on/off, repeat-last-n 64/full, and top-p variants.

@@ -199,6 +199,81 @@ fn explicit_generation_comparison_requires_the_exact_corpus_and_full_coverage() 
 }
 
 #[test]
+fn saved_comparison_requires_one_identity_matching_every_selected_record() {
+    let output = tempfile::tempdir().unwrap();
+    let archive =
+        run_service_defaults_benchmark(&mock_options(output.path().to_path_buf())).unwrap();
+    let baseline_path = output.path().join("results.json");
+    let candidate_path = output.path().join("candidate.json");
+    let candidate_id = "hy-mt3-q6-k";
+    let compare = |report: &hymt_bench::BenchmarkReport| {
+        std::fs::write(&candidate_path, serde_json::to_vec(report).unwrap()).unwrap();
+        compare_benchmarks(
+            &repo_path("benchmarks/corpus/v1.json"),
+            &baseline_path,
+            "llama-cpp-q6-k",
+            &candidate_path,
+            candidate_id,
+        )
+    };
+
+    let comparison = compare(&archive).unwrap();
+    let side = &comparison["candidate"];
+    assert_eq!(side["identity"]["id"], candidate_id);
+    for field in ["backend", "quantization"] {
+        assert_eq!(side["identity"][field], side["summary"][field]);
+    }
+
+    let mut ambiguous = archive.clone();
+    let mut duplicate = archive
+        .metadata
+        .systems
+        .iter()
+        .find(|metadata| metadata.id == candidate_id)
+        .unwrap()
+        .clone();
+    duplicate.gguf_sha256 = Some("f".repeat(64));
+    ambiguous.metadata.systems.push(duplicate);
+    let mut unchecked = Vec::new();
+    if !matches!(compare(&ambiguous), Err(error) if error.to_string().contains("duplicate metadata"))
+    {
+        unchecked.push("duplicate metadata".to_owned());
+    }
+
+    let mut selected = archive
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            (record.system_id == candidate_id && record.sampler_id == "service-defaults")
+                .then_some(index)
+        });
+    let first = selected.next().unwrap();
+    let last = selected.next_back().unwrap();
+    for index in [first, last] {
+        for field in ["backend", "quantization"] {
+            let mut contradictory = archive.clone();
+            let record = &mut contradictory.records[index];
+            if field == "backend" {
+                record.backend = "vllm".into();
+            } else {
+                record.quantization = "Q4_K_M".into();
+            }
+            let example_id = &archive.records[index].example_id;
+            if !matches!(compare(&contradictory), Err(error)
+                if error.to_string().contains("contradicts metadata") && error.to_string().contains(example_id))
+            {
+                unchecked.push(format!("{example_id} {field}"));
+            }
+        }
+    }
+    assert!(
+        unchecked.is_empty(),
+        "unreported identity violations: {unchecked:?}"
+    );
+}
+
+#[test]
 fn service_defaults_entry_rejects_a_sampler_with_client_overrides() {
     let output = tempfile::tempdir().unwrap();
     let systems = std::fs::read_to_string(repo_path("benchmarks/systems.toml")).unwrap();
@@ -234,6 +309,10 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
     };
     let mut baseline = run_service_defaults_benchmark(&baseline_options).unwrap();
     let mut candidate = run_service_defaults_benchmark(&candidate_options).unwrap();
+    candidate.metadata.systems[0].id = "unconfigured-candidate".into();
+    for record in &mut candidate.records {
+        record.system_id = "unconfigured-candidate".into();
+    }
     let baseline_path = baseline_options.output_dir.join("results.json");
     let candidate_path = candidate_options.output_dir.join("results.json");
     let compare = |baseline: &hymt_bench::BenchmarkReport,
@@ -245,7 +324,7 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
             &baseline_path,
             "llama-cpp-q6-k",
             &candidate_path,
-            "hy-mt3-q6-k",
+            "unconfigured-candidate",
         )
     };
     baseline.metadata.mode = "live".into();
@@ -322,4 +401,167 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
     baseline.metadata.systems[0].model_revision = Some("ab".into());
     candidate.metadata.systems[0].model_revision = Some("AB".into());
     assert!(compare(&baseline, &candidate).is_ok());
+}
+
+#[test]
+fn baseline_regression_requires_every_selected_sampler() {
+    let output = tempfile::tempdir().unwrap();
+    let defaults = RunOptions {
+        system_ids: vec!["llama-cpp-q6-k".into()],
+        ..mock_options(output.path().join("defaults"))
+    };
+    run_service_defaults_benchmark(&defaults).unwrap();
+    let options = RunOptions {
+        output_dir: output.path().join("current"),
+        baseline_path: Some(defaults.output_dir.join("results.json")),
+        ..defaults.clone()
+    };
+    let passed = |report: &hymt_bench::BenchmarkReport| {
+        report
+            .gates
+            .iter()
+            .find(|gate| gate.name == "baseline-quality-regression")
+            .unwrap()
+            .passed
+    };
+    assert!(!passed(&run_benchmark(&options).unwrap()));
+
+    let archive = mock_options(output.path().join("archive"));
+    let mut report = run_benchmark(&archive).unwrap();
+    let archive_path = archive.output_dir.join("results.json");
+    let options = RunOptions {
+        baseline_path: Some(archive_path.clone()),
+        ..options
+    };
+    assert!(passed(&run_benchmark(&options).unwrap()));
+    assert!(passed(&run_service_defaults_benchmark(&options).unwrap()));
+
+    let selected = report
+        .summaries
+        .iter()
+        .position(|summary| {
+            summary.system_id == "llama-cpp-q6-k" && summary.sampler_id != "service-defaults"
+        })
+        .unwrap();
+    let omitted = report.summaries.remove(selected);
+    std::fs::write(&archive_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert!(!passed(&run_benchmark(&options).unwrap()));
+    assert!(passed(&run_service_defaults_benchmark(&options).unwrap()));
+    report.summaries.push(omitted);
+    report
+        .summaries
+        .iter_mut()
+        .find(|summary| {
+            summary.system_id == "llama-cpp-q6-k" && summary.sampler_id == "service-defaults"
+        })
+        .unwrap()
+        .chrf = None;
+    std::fs::write(&archive_path, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert!(!passed(&run_service_defaults_benchmark(&options).unwrap()));
+}
+
+#[test]
+fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
+    let output = tempfile::tempdir().unwrap();
+    let baseline_options = RunOptions {
+        system_ids: vec!["llama-cpp-q6-k".into()],
+        ..mock_options(output.path().join("baseline"))
+    };
+    let mut baseline = run_service_defaults_benchmark(&baseline_options).unwrap();
+    baseline.metadata.mode = "live".into();
+    baseline.metadata.systems[0].model = Some("legacy-mt2".into());
+    baseline.metadata.systems[0].model_revision = Some("a".repeat(40));
+    baseline.metadata.systems[0].gguf_sha256 = Some("a".repeat(64));
+    let baseline_path = baseline_options.output_dir.join("results.json");
+    std::fs::write(&baseline_path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+    let systems: toml::Value =
+        toml::from_str(include_str!("../../../benchmarks/systems.toml")).unwrap();
+
+    for id in ["hy-mt3-q6-k", "hy-mt3-q5-k-m", "hy-mt3-q4-k-m"] {
+        let options = RunOptions {
+            system_ids: vec![id.into()],
+            ..mock_options(output.path().join(id))
+        };
+        let mut candidate =
+            serde_json::to_value(run_service_defaults_benchmark(&options).unwrap()).unwrap();
+        let definition = systems["systems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|system| system["id"].as_str() == Some(id))
+            .unwrap();
+        let pin = &definition["pinned_model"];
+        candidate["metadata"]["mode"] = "live".into();
+        let identity = &mut candidate["metadata"]["systems"][0];
+        for field in [
+            "model_revision",
+            "tokenizer_revision",
+            "backend_version",
+            "gguf_sha256",
+            "gguf_source",
+        ] {
+            identity[field] = serde_json::to_value(&pin[field]).unwrap();
+        }
+        identity["model"] = serde_json::to_value(&pin["alias"]).unwrap();
+        identity["endpoint_configured"] = true.into();
+        identity["resolved_props"] = serde_json::json!({
+            "model_alias": pin["alias"].as_str().unwrap(),
+            "model_path": format!("/models/{}", pin["gguf_source"]["filename"].as_str().unwrap()),
+            "build_info": pin["backend_version"].as_str().unwrap(),
+        });
+        let candidate_path = options.output_dir.join("results.json");
+        let compare = |candidate: &serde_json::Value| {
+            std::fs::write(&candidate_path, serde_json::to_vec(candidate).unwrap()).unwrap();
+            compare_benchmarks(
+                &options.corpus_path,
+                &baseline_path,
+                "llama-cpp-q6-k",
+                &candidate_path,
+                id,
+            )
+        };
+        assert!(compare(&candidate).is_ok(), "{id}");
+        for (field, value) in [
+            ("model", serde_json::json!("invented-model")),
+            ("model_revision", serde_json::json!("d".repeat(40))),
+            ("tokenizer_revision", serde_json::json!("d".repeat(40))),
+            ("backend_version", serde_json::json!("e".repeat(40))),
+            ("gguf_sha256", serde_json::json!("f".repeat(64))),
+            ("backend", serde_json::json!("vllm")),
+            ("quantization", serde_json::json!("invented-quant")),
+            ("endpoint_configured", serde_json::json!(false)),
+            ("resolved_props", serde_json::Value::Null),
+        ] {
+            let mut changed = candidate.clone();
+            changed["metadata"]["systems"][0][field] = value;
+            assert!(compare(&changed).is_err(), "{id}: {field}");
+        }
+        for (object, field, value) in [
+            ("gguf_source", "repository", "invented/repository"),
+            ("gguf_source", "revision", "invented-revision"),
+            ("gguf_source", "filename", "invented.gguf"),
+            ("resolved_props", "model_alias", "invented-model"),
+            ("resolved_props", "model_path", "/models/invented.gguf"),
+            ("resolved_props", "build_info", "b1-deadbeef"),
+        ] {
+            let mut changed = candidate.clone();
+            changed["metadata"]["systems"][0][object][field] = value.into();
+            assert!(compare(&changed).is_err(), "{id}: {object}.{field}");
+        }
+        let mut regenerated = candidate.clone();
+        let identity = &mut regenerated["metadata"]["systems"][0];
+        identity["model"] = "regenerated".into();
+        identity["resolved_props"]["model_alias"] = "regenerated".into();
+        identity["advertised_models"] = serde_json::json!(["regenerated"]);
+        identity["model_revision"] = "d".repeat(40).into();
+        identity["tokenizer_revision"] = "d".repeat(40).into();
+        identity["gguf_sha256"] = "f".repeat(64).into();
+        identity["gguf_source"]["repository"] = "regenerated/repository".into();
+        identity["gguf_source"]["revision"] = "d".repeat(40).into();
+        identity["gguf_source"]["filename"] = "regenerated.gguf".into();
+        identity["resolved_props"]["model_path"] = "/models/regenerated.gguf".into();
+        identity["backend_version"] = "e".repeat(40).into();
+        identity["resolved_props"]["build_info"] = "e".repeat(40).into();
+        assert!(compare(&regenerated).is_err());
+    }
 }

@@ -227,11 +227,10 @@ impl BackendRuntimeInfo {
         })
     }
 
-    /// Evidence that the runtime selected a known Hy-MT3 GGUF alias and its pinned framing.
-    /// Historical evidence is usable only within the existing replay policy.
+    /// Verified observation of a known Hy-MT3 GGUF alias and its pinned framing.
     pub fn attests_hy_mt3(&self, configured_model: &str) -> bool {
         self.backend == GenerationBackend::LlamaCpp
-            && self.verification_status != BackendVerificationStatus::Unverified
+            && self.is_verified()
             && self.build.as_ref().is_some_and(|build| !build.is_empty())
             && self.served_model.as_deref().is_some_and(|alias| {
                 (configured_model.is_empty() || alias == configured_model)

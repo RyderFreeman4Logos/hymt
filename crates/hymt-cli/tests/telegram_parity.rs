@@ -13,7 +13,10 @@ use hymt_cache::history::HistoryDB;
 use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::model_profile::ModelProfile;
+use hymt_core::runtime::BackendVerificationStatus;
+use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
+use hymt_translate::{plan_translation, TokenCountingSource};
 use serde_json::{json, Value};
 use telegram::poll::{handle_update, TelegramDocumentApi, TelegramMessageApi, Update};
 
@@ -240,7 +243,7 @@ async fn telegram_mt3_strict_text_preflights_on_miss_and_replays_offline() {
             )
             .replace("[cache]\nenabled=false", "[cache]\nenabled=true")
             .replace("[telegram]", &format!("[telegram]\nstream={stream}"));
-        std::fs::write(path, config).unwrap();
+        std::fs::write(&path, &config).unwrap();
         std::fs::write(
             fixture.dir.join("mt3-props.json"),
             serde_json::to_vec(&json!({
@@ -268,6 +271,63 @@ async fn telegram_mt3_strict_text_preflights_on_miss_and_replays_offline() {
         result.unwrap();
         assert_eq!(api.replies(), [("message".into(), "FIRSTRESULT".into())]);
         assert_eq!(fixture.records("upstream.jsonl").len(), 1);
+
+        // The shared cache retains /props even if the origin can still serve a
+        // cache miss. Strict token budgeting needs a fresh template observation.
+        std::fs::write(fixture.dir.join("props-unavailable"), []).unwrap();
+        let strict_budget_config = config.replace(
+            "strict_backend_preflight=true",
+            "strict_backend_preflight=false",
+        );
+        std::fs::write(&path, &strict_budget_config).unwrap();
+        let strict_budget = HotConfig::from_path(&path).unwrap();
+        let runtime = TranslationClient::new(strict_budget)
+            .unwrap()
+            .preflight_backend()
+            .await
+            .unwrap()
+            .runtime;
+        assert_eq!(
+            runtime.verification_status,
+            BackendVerificationStatus::Historical
+        );
+        let uncached_source = "SECONDOWNER omega.";
+        let (result, api) = bot_text(&home, uncached_source, &segmenter).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("strict_token_budget=true refuses approximate"),
+            "{error}"
+        );
+        assert!(api.replies().is_empty());
+        assert_eq!(fixture.records("requests.jsonl").len(), 1);
+        assert_eq!(fixture.records("upstream.jsonl").len(), 1);
+
+        std::fs::write(
+            &path,
+            strict_budget_config.replace("strict_token_budget=true", "strict_token_budget=false"),
+        )
+        .unwrap();
+        let approximate = HotConfig::from_path(&path).unwrap();
+        approximate.set_backend_runtime_info(runtime);
+        let plan = plan_translation(
+            uncached_source,
+            "zh",
+            &approximate,
+            &segmenter,
+            &TemplateType::Default,
+            &PromptOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.token_budget.counting_source,
+            TokenCountingSource::Approximate
+        );
+        let (result, api) = bot_text(&home, uncached_source, &segmenter).await;
+        result.unwrap();
+        assert_eq!(api.replies(), [("message".into(), "SECONDRESULT".into())]);
+        assert_eq!(fixture.records("upstream.jsonl").len(), 2);
+
+        std::fs::write(&path, config).unwrap();
         fixture.server.kill().unwrap();
         fixture.server.wait().unwrap();
 

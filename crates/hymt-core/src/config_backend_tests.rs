@@ -100,7 +100,7 @@ fn partial_sampler_override_does_not_verify_the_cache_identity() {
 #[test]
 fn hy_mt3_profile_caps_requests_and_separates_candidate_fingerprints() {
     use crate::model_profile::ModelProfile;
-    use crate::runtime::BackendRuntimeInfo;
+    use crate::runtime::{BackendRuntimeInfo, BackendVerificationStatus};
 
     let profile = ModelProfile::HyMt3_7b;
     // Unmodified template from the pinned Tencent Hy-MT3-7B repository (Apache-2.0).
@@ -137,6 +137,9 @@ fn hy_mt3_profile_caps_requests_and_separates_candidate_fingerprints() {
                 assert_eq!(runtime.false_eos_token, None);
                 assert!(runtime.attests_hy_mt3(alias));
                 assert!(!runtime.attests_hy_mt3("different-model"));
+                let mut historical = runtime.clone();
+                historical.verification_status = BackendVerificationStatus::Historical;
+                assert!(!historical.attests_hy_mt3(alias));
                 config.set_backend_runtime_info(runtime);
                 assert_eq!(config.resolved_per_request_context(), 6144);
                 let fingerprint = config.inference_fingerprint("default", "").unwrap();

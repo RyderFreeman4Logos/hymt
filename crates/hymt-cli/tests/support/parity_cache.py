@@ -34,6 +34,9 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.path == "/props" and (root / "props-unavailable").exists():
+            self.reply({}, status=503)
+            return
         mt3_props = root / "mt3-props.json"
         overrides = json.loads(mt3_props.read_text()) if mt3_props.exists() else {}
         if self.path == "/props":

@@ -603,30 +603,7 @@ async fn live_system_metadata(
         }
         _ => None,
     };
-    if let Some(pinned) = &system.pinned_model {
-        let props = resolved_props
-            .as_ref()
-            .ok_or_else(|| anyhow!("pinned system {} requires valid /props", system.id))?;
-        let alias = props.get("model_alias").and_then(Value::as_str);
-        let filename = props
-            .get("model_path")
-            .and_then(Value::as_str)
-            .and_then(|path| Path::new(path).file_name());
-        if alias != Some(pinned.alias.as_str())
-            || filename != Some(std::ffi::OsStr::new(&pinned.gguf_source.filename))
-        {
-            bail!(
-                "system {} /props does not match the pinned model alias and filename",
-                system.id
-            );
-        }
-        if !runtime_build_matches(props, &pinned.backend_version) {
-            bail!(
-                "system {} /props build does not match the pinned backend commit",
-                system.id
-            );
-        }
-    }
+    validate_pinned_runtime(system, resolved_props.as_ref())?;
     let mut metadata = system_metadata(system, true, resolved_props);
     metadata.model = Some(effective_model.to_owned());
     if let Ok(response) = client
@@ -690,6 +667,76 @@ async fn live_system_metadata(
     }
     validate_advertised_model(&metadata)?;
     Ok(metadata)
+}
+
+fn validate_pinned_runtime(system: &SystemDefinition, props: Option<&Value>) -> Result<()> {
+    let Some(pinned) = &system.pinned_model else {
+        return Ok(());
+    };
+    let props =
+        props.ok_or_else(|| anyhow!("pinned system {} requires valid /props", system.id))?;
+    let alias = props.get("model_alias").and_then(Value::as_str);
+    let filename = props
+        .get("model_path")
+        .and_then(Value::as_str)
+        .and_then(|path| Path::new(path).file_name());
+    if alias != Some(pinned.alias.as_str())
+        || filename != Some(std::ffi::OsStr::new(&pinned.gguf_source.filename))
+    {
+        bail!(
+            "system {} /props does not match the pinned model alias and filename",
+            system.id
+        );
+    }
+    if !runtime_build_matches(props, &pinned.backend_version) {
+        bail!(
+            "system {} /props build does not match the pinned backend commit",
+            system.id
+        );
+    }
+    Ok(())
+}
+
+fn validate_pinned_report(system: &SystemDefinition, metadata: &SystemMetadata) -> Result<()> {
+    let Some(pinned) = &system.pinned_model else {
+        return Ok(());
+    };
+    if !metadata.endpoint_configured
+        || metadata.backend != system.backend
+        || metadata.quantization != system.quantization
+        || metadata.gguf_source.as_ref() != Some(&pinned.gguf_source)
+    {
+        bail!(
+            "report identity does not match the canonical pinned system {}",
+            system.id
+        );
+    }
+    let fields = [
+        (system.model_env.as_str(), metadata.model.as_ref()),
+        (
+            system.model_revision_env.as_str(),
+            metadata.model_revision.as_ref(),
+        ),
+        (
+            system.tokenizer_revision_env.as_str(),
+            metadata.tokenizer_revision.as_ref(),
+        ),
+        (
+            system.backend_version_env.as_str(),
+            metadata.backend_version.as_ref(),
+        ),
+        (
+            system.gguf_sha256_env.as_deref().unwrap_or_default(),
+            metadata.gguf_sha256.as_ref(),
+        ),
+    ];
+    validate_live_metadata_with(&[system], |name| {
+        fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value.cloned())
+    })?;
+    validate_pinned_runtime(system, metadata.resolved_props.as_ref())
 }
 
 fn runtime_model_name(props: &Value) -> Option<&str> {
@@ -978,6 +1025,7 @@ fn evaluate_gates(
         summaries,
         baseline,
         gates.quality.max_baseline_chrf_regression,
+        systems,
     ));
     results.push(quantization_gate(summaries, systems, gates));
     results.push(quantization_throughput_gate(summaries, systems, gates));
@@ -1052,6 +1100,7 @@ fn baseline_gate(
     summaries: &[MetricSummary],
     baseline: Option<&BenchmarkReport>,
     max_regression: f64,
+    systems: &[&SystemDefinition],
 ) -> GateResult {
     let Some(baseline) = baseline else {
         return GateResult {
@@ -1084,10 +1133,12 @@ fn baseline_gate(
         .collect();
     gate(
         "baseline-quality-regression",
-        !deltas.is_empty() && deltas.iter().all(|delta| *delta >= -max_regression),
+        !deltas.is_empty()
+            && deltas.len() == systems.iter().map(|system| system.sampler_variants.len()).sum::<usize>()
+            && deltas.iter().all(|delta| *delta >= -max_regression),
         min_value(&deltas),
         max_regression,
-        "chrF delta versus same system and sampler baseline",
+        "every selected system/sampler requires a comparable chrF baseline; delta must meet the regression limit",
     )
 }
 fn quantization_gate(
@@ -1351,12 +1402,20 @@ pub fn compare_benchmarks(
         bail!("comparison corpus does not match the saved reports");
     }
 
-    let baseline_summary = service_defaults_summary(&baseline, baseline_system, &corpus)?;
-    let candidate_summary = service_defaults_summary(&candidate, candidate_system, &corpus)?;
+    let baseline_identity = comparison_identity(&baseline, baseline_system)?;
+    let candidate_identity = comparison_identity(&candidate, candidate_system)?;
     if candidate.metadata.mode == "live" {
-        let baseline_identity = comparison_identity(&baseline, baseline_system)?;
-        let candidate_identity = comparison_identity(&candidate, candidate_system)?;
+        let canonical: SystemsConfig =
+            toml::from_str(include_str!("../../../benchmarks/systems.toml"))
+                .context("parse embedded canonical benchmark systems")?;
         for system in [baseline_identity, candidate_identity] {
+            if let Some(definition) = canonical
+                .systems
+                .iter()
+                .find(|definition| definition.id == system.id)
+            {
+                validate_pinned_report(definition, system)?;
+            }
             validate_advertised_model(system)?;
             if system.model.as_deref().is_none_or(|value| value.is_empty())
                 || system.model_revision.as_deref().is_none_or(|value| {
@@ -1389,6 +1448,8 @@ pub fn compare_benchmarks(
             bail!("live migration comparison requires distinct model identities, revisions and weights");
         }
     }
+    let baseline_summary = service_defaults_summary(&baseline, baseline_identity, &corpus)?;
+    let candidate_summary = service_defaults_summary(&candidate, candidate_identity, &corpus)?;
     let delta = |baseline: Option<f64>, candidate: Option<f64>| {
         baseline.zip(candidate).map(|(base, new)| new - base)
     };
@@ -1397,8 +1458,8 @@ pub fn compare_benchmarks(
         "mode": candidate.metadata.mode,
         "corpus_sha256": candidate.metadata.corpus_sha256,
         "prompt_schema_version": corpus.prompt_schema_version,
-        "baseline": comparison_side(&baseline, baseline_system, &baseline_summary)?,
-        "candidate": comparison_side(&candidate, candidate_system, &candidate_summary)?,
+        "baseline": comparison_side(&baseline, baseline_identity, &baseline_summary),
+        "candidate": comparison_side(&candidate, candidate_identity, &candidate_summary),
         "chrf_delta": delta(baseline_summary.chrf, candidate_summary.chrf),
         "latency_p50_ms_delta": delta(baseline_summary.latency_p50_ms, candidate_summary.latency_p50_ms),
         "latency_p95_ms_delta": delta(baseline_summary.latency_p95_ms, candidate_summary.latency_p95_ms),
@@ -1407,9 +1468,10 @@ pub fn compare_benchmarks(
 
 fn service_defaults_summary(
     report: &BenchmarkReport,
-    system_id: &str,
+    identity: &SystemMetadata,
     corpus: &Corpus,
 ) -> Result<MetricSummary> {
+    let system_id = &identity.id;
     let mut expected: HashMap<_, _> = corpus
         .examples
         .iter()
@@ -1419,8 +1481,18 @@ fn service_defaults_summary(
     for record in report
         .records
         .iter()
-        .filter(|record| record.system_id == system_id && record.sampler_id == "service-defaults")
+        .filter(|record| &record.system_id == system_id && record.sampler_id == "service-defaults")
     {
+        if record.backend != identity.backend || record.quantization != identity.quantization {
+            bail!(
+                "example {} for {system_id} contradicts metadata (backend {} versus {}, quantization {} versus {})",
+                record.example_id,
+                record.backend,
+                identity.backend,
+                record.quantization,
+                identity.quantization
+            );
+        }
         let example = expected.remove(record.example_id.as_str()).ok_or_else(|| {
             anyhow!(
                 "unexpected or duplicate example {} for {system_id}",
@@ -1448,28 +1520,33 @@ fn service_defaults_summary(
 
 fn comparison_side(
     report: &BenchmarkReport,
-    system_id: &str,
+    identity: &SystemMetadata,
     summary: &MetricSummary,
-) -> Result<Value> {
-    let identity = comparison_identity(report, system_id)?;
-    Ok(json!({
+) -> Value {
+    json!({
         "run_id": report.metadata.run_id,
         "benchmark_commit": report.metadata.benchmark_commit,
         "identity": identity,
         "summary": summary,
-    }))
+    })
 }
 
 fn comparison_identity<'a>(
     report: &'a BenchmarkReport,
     system_id: &str,
 ) -> Result<&'a SystemMetadata> {
-    report
+    let mut matching = report
         .metadata
         .systems
         .iter()
-        .find(|system| system.id == system_id)
-        .ok_or_else(|| anyhow!("report lacks metadata for {system_id}"))
+        .filter(|system| system.id == system_id);
+    let identity = matching
+        .next()
+        .ok_or_else(|| anyhow!("report lacks metadata for {system_id}"))?;
+    if matching.next().is_some() {
+        bail!("report contains duplicate metadata for {system_id}");
+    }
+    Ok(identity)
 }
 
 fn write_report(report: &BenchmarkReport, output_dir: &Path) -> Result<()> {
