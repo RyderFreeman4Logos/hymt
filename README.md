@@ -141,7 +141,7 @@ Set `[endpoint].profile` to match the deployed model. The recognized values and 
 |---|---|
 | `hy_mt2_1_8b` | Tested Hy-MT2 1.8B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `hy_mt2_7b` | Tested Hy-MT2 7B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
-| `hy_mt3_7b` | Hy-MT3 7B candidate profile with a pinned tokenizer and verified chat framing. |
+| `hy_mt3_7b` | Hy-MT3 7B profile with a pinned tokenizer and verified chat framing. |
 | `hy_mt2_30b_a3b` | Tested Hy-MT2 30B-A3B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `generic` (or omitted) | Unprofiled mode: no tested Hy-MT2 tokenizer or sampling guidance. |
 
@@ -238,7 +238,7 @@ Application segment and whole-output caches default to off. Set `[cache].enabled
 With `[cache].enabled = true`, eligible completed runs also retain a bounded proof alongside the task output. Matching source, target, current rendered prompts and adapter request bytes, tokenizer, ordered ownership plan, limits and transport policy can replay locally before remote preflight, including strict preflight, when the service is unreachable. Historical runtime evidence stays inside replay validation and never authorizes new requests or cold timing samples. Missing, legacy, corrupt or changed evidence falls through to normal live behavior without emitting a tentative prefix. Complete runs with Verified identity qualify when every segment succeeds with its original logical prompt. Successful network retries resend the identical request and may populate proofs; protocol-completeness retries use a revised prompt and do not. Degraded results and legacy segment-cache hits do not populate proofs. Network retries and offline replays never calibrate cold timing. Stream and buffered request contracts remain separate. `hymt history --clear` deletes these proofs with their tasks. Replay checks request and transport evidence, without judging model text or attesting to the current backend.
 
 
-`hymt` plans each translation against the Hy-MT2 tokenizer and the selected prompt template. When application caching is enabled, translated segments are keyed by:
+`hymt` plans each translation against the selected model tokenizer and the selected prompt template. When application caching is enabled, translated segments are keyed by:
 
 - segment content hash
 - target language

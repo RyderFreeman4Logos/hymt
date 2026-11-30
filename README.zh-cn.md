@@ -3,17 +3,17 @@
 # hymt
 
 [![许可证：Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![模型](https://img.shields.io/badge/model-Hy--MT2-orange)
+![模型](https://img.shields.io/badge/model-Hy--MT3-orange)
 ![平台](https://img.shields.io/badge/platform-Linux-lightgrey)
 
-Hy-MT2是一款实用的Rust命令行工具：具备分词器感知的分段功能、分段级缓存复用、管道安全的令牌流处理、支持Markdown格式的文档翻译、批量翻译、命令输出翻译功能，同时还支持热重载配置。
+面向 Hy-MT3 的 Rust 命令行工具，支持按分词器分段、分段缓存复用、管道流式输出、Markdown 文档翻译、批量翻译、命令输出翻译和配置热重载。
 
 `hymt` 是为那些需要处理真实终端界面及 Markdown 工作流程的翻译任务而设计的，而不仅仅是处理零散的文本字符串。它会将进度信息输出到 `stderr`，翻译内容则输出到 `stdout`，还会记录历史数据以帮助估算完成时间；当模型表现与历史预期相差较大时，它还能自动记录时间偏差问题。
 
 ## 为什么唱圣歌
 
 - 使用一个命令即可翻译定位文本、标准输入内容或文件。
-- 使用Hy-MT2分词器对长输入进行分节，而非盲目分割。
+- 按选定模型的分词器切分长文本。
 - 当您希望重用片段和完整输出时，请启用应用程序翻译缓存。
 - 默认按原文顺序逐 token 输出每个 chunk，使 `| less`、`| bat` 和 `| tee` 工作流程及时显示进度。原子 JSON 和 CLI 帮助、用法、选项类输入仍完全缓冲。
 - 使用具备结构感知边界的段落标记语法；请参见下文的混合语言限制。
@@ -41,23 +41,22 @@ just install-no-telegram
 
 ## 配置端点
 
-首次使用时，`hymt`会创建`~/.config/hymt/config.toml`文件。典型的配置如下：
+首次使用时，`hymt` 会生成 `~/.config/hymt/config.toml`，默认连接 `127.0.0.1:8401` 上的 Hy-MT3 质量服务。随附的 systemd 单元监听配置中的 Tailnet 地址。可以连接该地址，或使用下方的共享缓存地址。
 
 ```toml
 [endpoint]
-url = "http://100.78.159.38:8401/v1"
+url = "http://100.78.159.38:8402/v1"
 api_key = ""
-model = ""
-# Select one supported, tested Hy-MT2 profile, or use "generic" for an unprofiled endpoint.
-profile = "hy_mt2_7b"
+model = "hy-mt3-7b-q6_k-90aa8361"
+profile = "hy_mt3_7b"
 # Choose the adapter from the server implementation, not its URL.
 backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
-# `llama-server -c` is the service-wide allocation. The throughput unit uses
-# 65,536 total tokens across 8 slots; the quality unit uses 24,576 across 3.
-total_context = 65536
-parallel_slots = 8
+# `llama-server -c` is the service-wide allocation. The quality unit reserves
+# 8,192 tokens for its single slot.
+total_context = 8192
+parallel_slots = 1
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -65,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 8 # use 3 with hy-mt2-quality.service
+concurrency = 1
 stream = true
 config_version = 1
 timeout = 600
@@ -85,7 +84,7 @@ force_translate_all = false
 
 [inference]
 # The inference service owns sampler defaults. With no explicit override, hymt
-# omits every sampler field from the JSON request, including for Hy-MT2 profiles.
+# omits every sampler field from the JSON request.
 # Profiles remain tokenizer/model metadata and service-deployment guidance.
 
 [inference.override]
@@ -136,13 +135,13 @@ divergence_threshold = 2.0
 
 ## 模型简介（`[endpoint].profile`)
 
-为Hy-MT2端点明确设置`[endpoint].profile`。已识别的值及其适用范围如下：
+将 `[endpoint].profile` 设置为与已部署模型相符的值。支持以下配置。
 
 | 价值 | 覆盖范围 |
 |---|---|
 | `hy_mt2_1_8b` | 已使用固定的上游分词器源以及服务部署采样指导，对Hy-MT2 1.8B模型配置进行了测试。 |
 | `hy_mt2_7b` | 已测试带有固定上游分词器源及服务部署采样指导的Hy-MT2 7B模型配置。 |
-| `hy_mt3_7b` | Hy-MT3 7B 候选配置，固定上游分词器和经过校验的聊天模板。 |
+| `hy_mt3_7b` | Hy-MT3 7B 配置，使用固定版本的分词器和经过校验的聊天模板。 |
 | `hy_mt2_30b_a3b` | 已对带有固定上游分词器源及服务部署采样指导的Hy-MT2 30B-A3B模型配置进行了测试。 |
 | `generic` （或省略） | 未配置模式：未测试Hy-MT2分词器或采样指导规则。 |
 
@@ -239,7 +238,7 @@ force_translate_all = false    # default: false; set true to translate all non-c
 通过设置`[cache].enabled = true`，符合条件的已完成运行任务会在任务输出之外保留有限度的证明信息。当服务不可达时，可通过匹配的源数据、目标数据、当前生成的提示词以及适配器请求字节、分词器、有序所有权规则、限制条件与传输策略，在远程预检之前在本地进行重放操作，包括严格的预检流程。历史运行记录会用于重放验证，但不会用于授权新的请求或生成冷启动计时样本。缺失、过时、损坏或已变更的记录则会按正常实时处理方式运作，而不会生成临时前缀。只有当每个环节都使用原始逻辑提示词且全部成功时，具有经过验证身份的完整运行任务才符合条件。成功的网络重试会重新发送相同的请求，并可能生成证明信息；而遵循协议完整性要求的重试则会使用修改后的提示词，因此不会生成证明。质量下降的结果以及通过旧版分段缓存获取的数据则不会生成证明。网络重试和离线重放操作均不会进行冷启动计时校准。流式请求与缓冲式请求仍保持独立处理。执行`hymt history --clear`命令可同时删除这些证明信息及其对应的任务记录。重放验证会检查请求和传输相关证据，但不会对模型生成的文本进行评判，也不会对当前的后端服务进行认证。
 
 
-`hymt`会依据Hy-MT2分词器以及选定的提示模板来规划每次翻译。当启用应用缓存时，翻译后的内容会以特定键进行标识：
+`hymt` 使用选定模型的分词器和提示模板规划翻译。启用应用缓存时，分段缓存键包含以下内容。
 
 - 段落内容哈希值
 - 目标语言
@@ -281,8 +280,8 @@ hymt translate-doc docs/ --recursive
 - 普通的行内 Markdown 段落在源代码规划允许且最终请求预算充足时，会使用一个完整的请求。而引用、数学公式、转义后的语法、块级容器以及过大的段落则会采用基于源代码的分割方式；编译器会保留原始的段落和片段顺序，不会修改模型生成的标记或空白内容。
 - 短暂的连接故障、超时、HTTP 408/429/500/502/503/504错误以及响应内容被中断的情况，可重新尝试最多 `[translation].max_retries` （默认） `100` 再次尝试； `0` 仍然会发送初始请求）。一个预算用于处理每次请求中的连接故障和请求体故障，退避时间分别为0.5秒、1秒、2秒、4秒，最多为8秒。 `translation.timeout` 适用于每次推理尝试。必需的后端元数据/分词请求也会重试，每次尝试的超时时间为3秒；可选的诊断功能仍为单次尝试。缓冲输出会丢弃中断草稿并重试同一个完整原文 chunk。在每个 chunk 的初次渐进尝试中，Optimistic 流式输出只在尚未收到内容 token 时重试响应中断；收到内容后发生中断便报错，不会重复该草稿，即使该 chunk 尚在等待前面的 chunk 输出。认证/配置错误以及格式完全错误的JSON数据会立即导致处理失败。资源耗尽时则会出现分段上下文错误，且不会将部分数据视为成功的翻译结果保存下来。取消操作会停止重试。50秒内的中断仍在可承受范围内，但无论预算多充足，都无法保证能从更长时间的中断中恢复过来。
 - 协议截断（`length`) 以及缺失的流终止重试最多次数 `[completeness].max_retries`. 缓冲输出在重试耗尽且 `warn_only=true` 时保留完整原文段落并标记；严格模式和原子 JSON 输入仍会报错。Optimistic 流式输出若在初次渐进尝试中收到内容 token 后发现响应不完整，便报错并保留已有可见前缀，不报告成功。若初次尝试没有内容且未通过完整性检查，后续完整性重试仍完全缓冲：尚未发布的草稿可在配置的重试预算内恢复，最终只发布一次完整替代结果。Optimistic 模式下重试耗尽仍然报错。被保留的结果不会被存入成功的缓存中，也不会用于离线回放验证或定时采样。库的显式 Paragraph 模式在发布前恢复失败段落的完整原文，并在正文末尾追加提示；完全缓冲的输出仍在正文前放置提示。网络重试次数耗尽，以及运行时、认证、配置或取消方面的永久性故障仍属于错误情况。完整的空字符串与无响应的情况是不同的。
-- 源片段受扩展/上下文预算的限制。 `[translation].max_source_tokens_per_segment` （默认） `384`,你应该只输出中文。 `0` 禁用）。保守的默认设置可避免70亿参数模型在达到预设输出限制前就结束长文本翻译；只有在通过实际部署的端点验证了完整输出后，才可提高该限制。对于已下载分词器的固定Hy-MT2配置文件，规划器会在预留输出令牌之前，先处理并统计完整的聊天请求内容（角色设定、提示语/上下文、助手标识以及完整性重试相关信息）。 `--plan` 报告计数来源、配置文件/分词器/模板标识、每个槽位的容量、输入/输出统计情况以及任何片段修订信息。
-- 如果活跃的配置文件/模板或标记器不可用，hymt会打印明确的标准错误警告，并采用保守的处理方式。 `2x` 输入的估算值加上一个数值 `64`– 令牌聊天框架限额。已设置 `[translation].strict_token_budget = true` 改为拒绝该近似路径；进行配置 `[endpoint].profile` 然后逃跑 `hymt tokenizer download` 用于地方预算编制。
+- 源片段受扩展预算、上下文预算和 `[translation].max_source_tokens_per_segment` 限制。默认每段 384 个 token，`0` 表示取消这个额外限制。具备匹配的分词器和模板时，规划器会在预留输出 token 前精确计算整个聊天请求，包括角色、提示词和重试预留。`--plan` 会显示计数来源、模型与分词器身份、单槽容量以及输入输出预算。
+- 无法精确计数时，`hymt` 会在 stderr 提示，并使用两倍的输入估算值和额外 64 个聊天模板 token。`[translation].strict_token_budget = true` 会拒绝近似预算。请将 `[endpoint].profile` 设置为与服务相符的值。Hy-MT3 会自动下载分词器。
 - 被标记的代码会以源码形式保留。当规划器要排除过大的受保护Markdown块（包括表格）时，它会发出警告并保留原始字节数据，而不会将其拆分以便模型处理；周围的文本仍可被翻译。超出容量限制的原子JSON会在任何翻译请求之前被拒绝。
 
 ## 批量翻译目录树
@@ -367,9 +366,9 @@ hymt telegram --regenerate-claim-password
 这样就能更轻松地追踪服务器设置、并发性或提示行为方面的退化问题。
 
 
-## Hy-MT3 7B 部署候选
+## 部署 Hy-MT3 7B
 
-[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。优先验证 Q6_K，在目标显卡上测出实际显存峰值和翻译质量后再选生产模式。
+[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。默认部署为 Q6_K，保留一个 8,192 token 的请求槽。
 
 | 单元 | 量化 | KV 缓存 | 总上下文 | 槽数 | 单槽上下文 |
 |---|---|---|---:|---:|---:|
@@ -377,17 +376,17 @@ hymt telegram --regenerate-claim-password
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 
-按 [英文安装说明及 SHA-256 表](README.md#hy-mt3-7b-deployment-candidates)获取固定版本的权重、逐文件校验，并为当前显卡和驱动构建固定版本的 llama.cpp CUDA 后端。`just install-hy-mt3-services` 只安装单元文件并重新加载 systemd。在维护窗口内停掉当前模型单元，再启动一个候选。所有模型单元共用 Tailnet 的 8401 端口且互斥。基准测试直连 8401。通过验收后，现有共享缓存仍可从 8402 转发。如果已有缓存入口占用 8401，使用候选单元的本地 systemd drop-in 绑定现有后端地址，例如 `127.0.0.1:8403`，并直连该地址跑基准。
+按[英文安装说明及 SHA-256 表](README.md#hy-mt3-7b-deployment)获取固定版本的权重并校验，使用该说明中的固定 llama.cpp CUDA 构建。`just install-hy-mt3-services` 安装单元并重新加载 systemd。启动 `hy-mt3-quality.service`，确认健康后启用开机启动，并禁用旧模型的启动单元。如果缓存入口已占用 8401，用 systemd drop-in 让模型监听回环地址，例如 `127.0.0.1:8404`，并让缓存代理使用该上游。
 
-在 `[endpoint]` 中设置 `profile = "hy_mt3_7b"`、`backend = "llama_cpp"`，并以候选单元的 `--alias` 值设置 `model`。质量候选的别名为 `hy-mt3-7b-q6_k-90aa8361`。将 `[backend]` 的总上下文、槽数和 `[translation].concurrency` 与表中配置对齐。每请求最多使用 8,192 个上下文 token，其中最多生成 4,096 个 token。
+在 `[endpoint]` 中设置 `profile = "hy_mt3_7b"`、`backend = "llama_cpp"` 和 `model = "hy-mt3-7b-q6_k-90aa8361"`。质量模式的 `[backend].total_context` 为 8192，`[backend].parallel_slots` 和 `[translation].concurrency` 为 1，`[translation].max_output_tokens` 为 4096。其他量化模式使用各自单元的别名、总上下文和槽数。
 
-用 `hymt tokenizer download` 下载固定版本的分词器。精确预算要求固定的分词器文件，以及匹配的 llama.cpp 元数据：服务公布的别名、候选 GGUF 文件名、受支持的构建 `b1-074f1f3`、聊天模板和 EOS。目标语言从 Hy-MT2 的 38 种扩到 102 种，旧配置保留原语言范围。上游的 `zh-TR`、已有的 `zh-TW` 都映射到内部 `zh-Hant`，文件后缀仍为 `zh-hant`。
+CLI 和 Telegram 缺少 Hy-MT3 分词器时，会自动下载[腾讯固定版本](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae)。也可以用 `hymt tokenizer download` 提前下载。精确预算要求匹配固定分词器、服务别名、GGUF 文件名、llama.cpp 构建 `b1-074f1f3`、聊天模板和 EOS。`strict_token_budget = true` 会拒绝近似预算。
 
 腾讯的生成配置将 `<|eos|>`（127960）和 `<|extra_5|>`（127967）都列为停止标记。候选服务通过 `--override-kv tokenizer.ggml.eot_token_id=int:127967` 在加载时让 llama.cpp 识别两者。验收时分别强制生成这两个标记，确认都在生成一个 token 后停止。GGUF 文件继续使用发布时的校验和。[固定版本的生成配置](https://huggingface.co/tencent/Hy-MT3-7B/blob/769b1a2c00af445807aa1b623a43f21549b9feae/generation_config.json)
 
-显存容量应以满 GPU 卸载、近上限并发、取消恢复及运行日志实测。量化别名必须与校验过的权重匹配。在同路径和同别名下替换权重时，应更换服务身份或显式清理相关缓存。保留旧配置和旧权重以便回退。回退时停候选、启动原 Hy-MT2 单元、恢复配置，并重启固定了旧模型配置的常驻客户端。原始验证结果可通过 [基准工具](benchmarks/README.md)留存。
+用实际 GPU 卸载情况、接近上限的请求和运行日志确认显存容量。别名必须与校验过的权重匹配。切换时使用新模型别名专用的缓存数据库，保留原数据库和 guard 文件供回滚。切换配置后重启 Telegram 等常驻客户端。回滚时恢复原模型单元、客户端配置和缓存上游及数据库路径。
 
-## 通过Tailscale远程连接Hy-MT2
+## 通过 Tailscale 使用旧版 Hy-MT2
 
 该仓库在[`services/`](services)目录下包含两个互斥的systemd用户服务示例。`-c`表示服务级的上下文池；`--parallel`则用于将上下文分配给多个并发请求：
 
@@ -408,14 +407,14 @@ hymt telegram --regenerate-claim-password
 
 `just install-inference-cache`会将脚本和用户单元复制到固定路径，重新加载systemd，为后续登录启用缓存并启动该缓存。再次运行安装程序会使用已安装的代码重启正在运行的缓存。所提供的用户单元是针对特定主机的：它在Tailscale的`100.78.159.38:8402`端口上监听，并将请求转发到`100.78.159.38:8401`端的模型。
 
-普通兼容客户端会自动使用共享路由缓存，无需任何特殊配置。对于Hymt，需设置`[endpoint].url = "http://100.78.159.38:8402/v1"`，保持`backend = "llama_cpp"`不变，并将`[endpoint].model`设置为上游 `/v1/models`所公布的实际ID或别名。示例配置中空的`model`字段意味着省略了该请求字段，因此无法触发缓存命中。直接使用端口`8401`会刻意绕过共享缓存；浏览器客户端应使用现有的认证网关。通用CLI端点的默认设置保持不变。应用程序的缓存功能默认处于关闭状态；安装完成后，共享服务器缓存才会启用。
+兼容客户端可直接使用共享推理缓存。将 `[endpoint].url` 设置为 `http://100.78.159.38:8402/v1`，保持 `backend = "llama_cpp"`，并使用上游 `/v1/models` 公布的模型 ID 或别名。浏览器客户端请走现有的认证网关。应用内缓存默认关闭。
 
-跑 `python3 "$HOME/.local/share/hymt/inference-cache.py" clear --database "$HOME/.local/state/hymt/inference-cache.sqlite3"` 在替换模型字节而不更改已记录的元数据之后，清除操作会使已保存的条目以及正在处理的请求失效。同时，它还会移除保留的规划相关数据。只要缓存HTTP服务仍可访问，即便模型后端不可用——包括在缓存服务重启之后——它也能返回完整的JSON/SSE格式响应。保留数据则会被清除。 `/props` 和 `/v1/models` 携带 `X-Hymt-Planning: historical` 和 `X-Hymt-Observed-At`；CLI使用这些历史规划限制，而无需进行新的验证。有上限的精确分词响应会保留虚假EOS请求的偏差。严格的预检流程仍需实时验证。错误处理和显式绕过仍需后端支持。身份验证失败、元数据格式错误、TLS验证错误以及本地容量/数据库故障均不会允许重放操作。源地址/模型变更会导致旧证据失效。每个数据库都有一个私有的1字节字段。 `.guard` 该机制支持一个缓存进程的文件操作与许可处理。在完全恢复在线状态之前，被中断的身份查询或失败的无效化操作将不会被重试；守护进程会与其数据库保持同步。显式绕过机制仍保持透明性，不会检测缓存身份信息。该缓存独立于Hymt的翻译历史记录；但这并不会让无法访问的缓存服务在离线状态下可用。
+如果原地替换模型权重而服务元数据保持不变，请运行 `python3 "$HOME/.local/share/hymt/inference-cache.py" clear --database "$active_database"`，其中 `active_database` 是当前缓存单元配置的数据库路径。清除操作会使旧响应和保留的规划信息失效。上游暂时不可用时，仍可从同一模型、同一上游的历史身份读取已命中的完整响应。鉴权失败、无效元数据和本地缓存错误不会触发离线复用。数据库旁的 guard 文件用于防止并发进程写入。
 
 ## 建筑学
 
 - `crates/hymt-core`：热重载TOML配置、提示模板、CJK语言工具，以及输入覆盖度/传输检查功能。
-- `crates/hymt-segment`：Hy-MT2分词器集成，以及分层式和Markdown感知型分词功能。
+- `crates/hymt-segment`：固定版本的 Hy-MT 分词器、分层分段和 Markdown 感知分段。
 - `crates/hymt-client`：异步的OpenAI兼容HTTP客户端，具备重试处理、并发限制以及SSE流式传输功能。
 - `crates/hymt-cache`：SQLite段缓存和执行缓存、任务历史记录、召回率以及预计完成时间统计信息。
 - `crates/hymt-translate`：翻译编排、传输完成重试、批量/文档工作流以及已翻译文档。
