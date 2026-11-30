@@ -167,6 +167,20 @@ fn validate_systems(systems: &SystemsConfig, corpus: &Corpus) -> Result<()> {
             bail!("system {id} requires all five sampler variants");
         }
     }
+    for system in &systems.systems {
+        if system.sampler_variants.iter().any(|sampler| {
+            sampler.id == "service-defaults"
+                && (sampler.client_overrides
+                    || sampler.top_p.is_some()
+                    || sampler.min_p.is_some()
+                    || sampler.repeat_last_n.is_some())
+        }) {
+            bail!(
+                "system {} service-defaults must not configure client overrides",
+                system.id
+            );
+        }
+    }
     Ok(())
 }
 
@@ -386,6 +400,7 @@ struct StreamCompletion {
     output: String,
     finish_reason: Option<String>,
     first_token_ms: Option<f64>,
+    done: bool,
 }
 
 impl StreamCompletion {
@@ -396,11 +411,15 @@ impl StreamCompletion {
                 continue;
             }
             let line = std::str::from_utf8(&self.pending)?.trim();
-            if let Some(data) = line
-                .strip_prefix("data:")
-                .map(str::trim)
-                .filter(|data| *data != "[DONE]")
-            {
+            if let Some(data) = line.strip_prefix("data:").map(str::trim) {
+                if self.done {
+                    bail!("backend emitted a stream event after DONE");
+                }
+                if data == "[DONE]" {
+                    self.done = true;
+                    self.pending.clear();
+                    continue;
+                }
                 let value: Value =
                     serde_json::from_str(data).context("parse streamed backend event")?;
                 if value.get("error").is_some() {
@@ -416,7 +435,14 @@ impl StreamCompletion {
                 }
                 if let Some(reason) = completion_finish_reason(&value) {
                     validate_finish_reason(Some(&reason))?;
-                    self.finish_reason = Some(reason);
+                    if self
+                        .finish_reason
+                        .as_ref()
+                        .is_some_and(|first| first != &reason)
+                    {
+                        bail!("backend emitted conflicting stream finish reasons");
+                    }
+                    self.finish_reason.get_or_insert(reason);
                 }
             }
             self.pending.clear();
@@ -603,7 +629,102 @@ async fn live_system_metadata(
     }
     let mut metadata = system_metadata(system, true, resolved_props);
     metadata.model = Some(effective_model.to_owned());
+    if let Ok(response) = client
+        .get(format!("{base}/v1/models"))
+        .header("Cache-Control", "no-store")
+        .header("X-Hymt-Cache-Bypass", "1")
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+    {
+        if response.status().is_success() {
+            require_direct_response(&response)?;
+            if let Ok(models) = response.json::<Value>().await {
+                if let Some(models) = models.get("data").and_then(Value::as_array) {
+                    let runtime_alias = metadata
+                        .resolved_props
+                        .as_ref()
+                        .and_then(runtime_model_name);
+                    let groups: Vec<Vec<String>> = models
+                        .iter()
+                        .map(|model| {
+                            model
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .into_iter()
+                                .chain(
+                                    model
+                                        .get("aliases")
+                                        .and_then(Value::as_array)
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str),
+                                )
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .collect();
+                    let unique_names = |name: &str| -> Result<&Vec<String>> {
+                        let mut matching = groups
+                            .iter()
+                            .filter(|names| names.iter().any(|entry| entry == name));
+                        match (matching.next(), matching.next()) {
+                            (Some(names), None) => Ok(names),
+                            _ => bail!(
+                                "system {} model name must identify exactly one advertised row",
+                                system.id
+                            ),
+                        }
+                    };
+                    let selected = unique_names(effective_model)?;
+                    if let Some(alias) = runtime_alias {
+                        if unique_names(alias)? != selected {
+                            bail!("system {} requested and runtime names identify different model rows", system.id);
+                        }
+                    }
+                    metadata.advertised_models = Some(selected.clone());
+                }
+            }
+        }
+    }
+    validate_advertised_model(&metadata)?;
     Ok(metadata)
+}
+
+fn runtime_model_name(props: &Value) -> Option<&str> {
+    props
+        .get("model_alias")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            props
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+        })
+}
+
+fn validate_advertised_model(metadata: &SystemMetadata) -> Result<()> {
+    let model = metadata.model.as_deref().unwrap_or_default();
+    let advertised = metadata
+        .resolved_props
+        .as_ref()
+        .and_then(runtime_model_name);
+    let matches = match &metadata.advertised_models {
+        Some(names) => {
+            names.iter().any(|name| name == model)
+                && advertised.is_none_or(|alias| names.iter().any(|name| name == alias))
+        }
+        None => advertised.is_none_or(|alias| alias == model),
+    };
+    if !matches {
+        bail!(
+            "system {} advertised model does not match the recorded request identity",
+            metadata.id
+        );
+    }
+    Ok(())
 }
 
 fn runtime_build_matches(props: &Value, expected_commit: &str) -> bool {
@@ -637,6 +758,7 @@ fn system_metadata(
             .map(|pin| pin.gguf_source.clone()),
         backend_version: env_value(&system.backend_version_env),
         resolved_props,
+        advertised_models: None,
     }
 }
 fn env_value(name: &str) -> Option<String> {
@@ -1040,6 +1162,10 @@ fn quantization_throughput_gate(
 }
 
 fn sampler_gate(summaries: &[MetricSummary], gates: &DecisionGates) -> GateResult {
+    let absolute_passed = summaries.iter().all(|summary| {
+        summary.preservation_rate >= gates.sampler.min_preservation_rate
+            && summary.truncation_rate <= gates.sampler.max_truncation_rate
+    });
     let mut grouped: HashMap<&str, Vec<&MetricSummary>> = HashMap::new();
     for summary in summaries {
         grouped.entry(&summary.system_id).or_default().push(summary);
@@ -1048,11 +1174,11 @@ fn sampler_gate(summaries: &[MetricSummary], gates: &DecisionGates) -> GateResul
     if grouped.is_empty() {
         return GateResult {
             name: "sampler-compatibility".into(),
-            passed: true,
-            status: "not-evaluated".into(),
+            passed: absolute_passed,
+            status: if absolute_passed { "not-evaluated" } else { "failed" }.into(),
             observed: None,
             threshold: None,
-            message: "no system has multiple measured sampler variants".into(),
+            message: "absolute sampler preservation/truncation limits apply; cross-sampler spread not evaluated without multiple variants".into(),
         };
     }
     let spread: Vec<_> = grouped
@@ -1067,12 +1193,9 @@ fn sampler_gate(summaries: &[MetricSummary], gates: &DecisionGates) -> GateResul
                 .map(|(max, min)| max - min)
         })
         .collect();
-    let passed = spread.len() == grouped.len()
-        && max_value(&spread).is_some_and(|value| value <= gates.sampler.max_chrf_spread)
-        && grouped.values().flatten().all(|summary| {
-            summary.preservation_rate >= gates.sampler.min_preservation_rate
-                && summary.truncation_rate <= gates.sampler.max_truncation_rate
-        });
+    let passed = absolute_passed
+        && spread.len() == grouped.len()
+        && max_value(&spread).is_some_and(|value| value <= gates.sampler.max_chrf_spread);
     gate(
         "sampler-compatibility",
         passed,
@@ -1198,6 +1321,7 @@ fn validate_baseline_compatibility(
 }
 
 /// Compare the service defaults of two explicitly selected, different systems.
+/// Live migration evidence requires distinct full 40- or 64-character upstream Git object IDs.
 pub fn compare_benchmarks(
     corpus_path: &Path,
     baseline_path: &Path,
@@ -1229,6 +1353,42 @@ pub fn compare_benchmarks(
 
     let baseline_summary = service_defaults_summary(&baseline, baseline_system, &corpus)?;
     let candidate_summary = service_defaults_summary(&candidate, candidate_system, &corpus)?;
+    if candidate.metadata.mode == "live" {
+        let baseline_identity = comparison_identity(&baseline, baseline_system)?;
+        let candidate_identity = comparison_identity(&candidate, candidate_system)?;
+        for system in [baseline_identity, candidate_identity] {
+            validate_advertised_model(system)?;
+            if system.model.as_deref().is_none_or(|value| value.is_empty())
+                || system.model_revision.as_deref().is_none_or(|value| {
+                    !matches!(value.len(), 40 | 64)
+                        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                || (system.backend == "llama.cpp"
+                    && system.gguf_sha256.as_deref().is_none_or(|hash| {
+                        hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }))
+            {
+                bail!(
+                    "live comparison requires model identity, a full 40- or 64-character upstream Git object ID and GGUF SHA-256 for {}",
+                    system.id
+                );
+            }
+        }
+        if baseline_identity.model == candidate_identity.model
+            || baseline_identity
+                .model_revision
+                .as_ref()
+                .zip(candidate_identity.model_revision.as_ref())
+                .is_some_and(|(base, candidate)| base.eq_ignore_ascii_case(candidate))
+            || baseline_identity
+                .gguf_sha256
+                .as_ref()
+                .zip(candidate_identity.gguf_sha256.as_ref())
+                .is_some_and(|(base, candidate)| base.eq_ignore_ascii_case(candidate))
+        {
+            bail!("live migration comparison requires distinct model identities, revisions and weights");
+        }
+    }
     let delta = |baseline: Option<f64>, candidate: Option<f64>| {
         baseline.zip(candidate).map(|(base, new)| new - base)
     };
@@ -1291,18 +1451,25 @@ fn comparison_side(
     system_id: &str,
     summary: &MetricSummary,
 ) -> Result<Value> {
-    let identity = report
-        .metadata
-        .systems
-        .iter()
-        .find(|system| system.id == system_id)
-        .ok_or_else(|| anyhow!("report lacks metadata for {system_id}"))?;
+    let identity = comparison_identity(report, system_id)?;
     Ok(json!({
         "run_id": report.metadata.run_id,
         "benchmark_commit": report.metadata.benchmark_commit,
         "identity": identity,
         "summary": summary,
     }))
+}
+
+fn comparison_identity<'a>(
+    report: &'a BenchmarkReport,
+    system_id: &str,
+) -> Result<&'a SystemMetadata> {
+    report
+        .metadata
+        .systems
+        .iter()
+        .find(|system| system.id == system_id)
+        .ok_or_else(|| anyhow!("report lacks metadata for {system_id}"))
 }
 
 fn write_report(report: &BenchmarkReport, output_dir: &Path) -> Result<()> {
@@ -1452,6 +1619,246 @@ mod tests {
         incomplete.push_chunk(delta.as_bytes(), start).unwrap();
         incomplete.push_chunk(b"data: [DONE]\n\n", start).unwrap();
         assert!(incomplete.finish(start).is_err());
+    }
+
+    #[test]
+    fn streamed_completion_cannot_replace_terminal_reason_or_cross_done() {
+        let start = Instant::now();
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let corpus = load_corpus(&repo.join("benchmarks/corpus/v1.json")).unwrap();
+        for reason in ["length", "stop"] {
+            let mut completion = StreamCompletion::default();
+            completion
+                .push_chunk(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\n",
+                    start,
+                )
+                .unwrap();
+            completion
+                .push_chunk(
+                    format!("data: {{\"choices\":[{{\"finish_reason\":\"{reason}\"}}]}}\n\n")
+                        .as_bytes(),
+                    start,
+                )
+                .unwrap();
+            let response = completion.finish(start).unwrap();
+            assert_eq!(response.finish_reason.as_deref(), Some(reason));
+            assert_eq!(
+                score_example(
+                    &corpus.examples[0],
+                    &response.output,
+                    response.finish_reason.as_deref()
+                )
+                .truncated_or_incomplete,
+                reason == "length"
+            );
+        }
+        let mut completion = StreamCompletion::default();
+        completion
+            .push_chunk(
+                b"data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+                start,
+            )
+            .unwrap();
+        assert!(completion
+            .push_chunk(
+                b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                start
+            )
+            .is_err());
+
+        for later in [
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n".as_slice(),
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n".as_slice(),
+        ] {
+            let mut completion = StreamCompletion::default();
+            completion.push_chunk(b"data: [DONE]\n\n", start).unwrap();
+            assert!(completion.push_chunk(later, start).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn live_metadata_checks_optional_advertised_model_ids() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let systems = load_systems(&repo.join("benchmarks/systems.toml")).unwrap();
+        let system = systems
+            .systems
+            .iter()
+            .find(|system| system.id == "llama-cpp-q6-k")
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let requested = "/models/Hy-MT2-7B.i1-Q6_K.gguf";
+        for (props, models, expected, names) in [
+            (
+                json!({}),
+                Some(json!({"data": [{"id": requested}]})),
+                true,
+                Some(vec![requested]),
+            ),
+            (
+                json!({}),
+                Some(json!({"data": [{"id": "hy-mt3-7b-q6-k"}]})),
+                false,
+                None,
+            ),
+            (json!({}), None, true, None),
+            (
+                json!({}),
+                Some(
+                    json!({"data": [{"id": "A", "aliases": [requested]}, {"id": "B", "aliases": [requested]}]}),
+                ),
+                false,
+                None,
+            ),
+            (
+                json!({"model_alias": "A"}),
+                Some(
+                    json!({"data": [{"id": "A", "aliases": [requested]}, {"id": "B", "aliases": [requested]}]}),
+                ),
+                false,
+                None,
+            ),
+            (
+                json!({}),
+                Some(
+                    json!({"data": [{"id": "A", "aliases": [requested]}, {"id": "B", "aliases": ["other"]}]}),
+                ),
+                true,
+                Some(vec!["A", requested]),
+            ),
+            (
+                json!({"model_alias": "quality"}),
+                Some(json!({"data": [{"id": requested, "aliases": ["quality"]}]})),
+                true,
+                Some(vec![requested, "quality"]),
+            ),
+            (
+                json!({"model_alias": requested}),
+                Some(json!({"data": [{"id": "primary", "aliases": [requested]}]})),
+                true,
+                Some(vec!["primary", requested]),
+            ),
+            (
+                json!({"model_alias": "quality"}),
+                Some(json!({"data": [{"id": "other", "aliases": ["quality"]}, {"id": requested}]})),
+                false,
+                None,
+            ),
+            (
+                json!({"model_alias": "quality"}),
+                Some(
+                    json!({"data": [{"id": "other", "aliases": ["quality"]}, {"id": requested, "aliases": ["quality"]}]}),
+                ),
+                false,
+                None,
+            ),
+            (
+                json!({"model_alias": null, "model": "wrong-model"}),
+                None,
+                false,
+                None,
+            ),
+            (
+                json!({"model_alias": null, "model": requested}),
+                None,
+                true,
+                None,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let (metadata, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    live_system_metadata(&client, system, &endpoint, requested),
+                    async {
+                        for path in ["/props", "/v1/models"] {
+                            let (mut socket, _) = listener.accept().await.unwrap();
+                            let mut reader = BufReader::new(&mut socket);
+                            let mut line = String::new();
+                            reader.read_line(&mut line).await.unwrap();
+                            assert!(line.starts_with(&format!("GET {path} ")));
+                            loop {
+                                line.clear();
+                                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
+                            }
+                            let (status, body) = if path == "/props" {
+                                ("200 OK", props.to_string())
+                            } else if let Some(models) = &models {
+                                ("200 OK", models.to_string())
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                        }
+                    }
+                )
+            }).await.unwrap();
+            assert_eq!(
+                metadata.is_ok(),
+                expected,
+                "props={props}, models={models:?}"
+            );
+            if let Ok(metadata) = metadata {
+                assert_eq!(
+                    metadata.advertised_models,
+                    names.map(|names| names.into_iter().map(str::to_owned).collect())
+                );
+                let restored: SystemMetadata =
+                    serde_json::from_value(serde_json::to_value(&metadata).unwrap()).unwrap();
+                validate_advertised_model(&restored).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn single_sampler_still_enforces_absolute_sampler_limits() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut gates = load_decision_gates(&repo.join("benchmarks/decision-gates.toml")).unwrap();
+        gates.preservation.min_rate = 0.9;
+        gates.truncation.max_rate = 0.1;
+        let corpus_path = repo.join("benchmarks/corpus/v1.json");
+        let corpus = load_corpus(&corpus_path).unwrap();
+        let metadata =
+            reproducibility_metadata(&RunMode::Mock, &corpus_path, &corpus, &[]).unwrap();
+        let mut summary = MetricSummary {
+            system_id: "single".into(),
+            sampler_id: "service-defaults".into(),
+            chrf: Some(1.0),
+            preservation_rate: 0.95,
+            truncation_rate: 0.0,
+            ..MetricSummary::default()
+        };
+        let preservation = sampler_gate(&[summary.clone()], &gates);
+        summary.preservation_rate = 1.0;
+        summary.truncation_rate = 0.05;
+        let truncation = sampler_gate(&[summary.clone()], &gates);
+        for failure in [preservation, truncation] {
+            assert!(!failure.passed);
+            assert_eq!(failure.status, "failed");
+            assert_eq!(failure.observed, None);
+            assert!(failure
+                .message
+                .contains("cross-sampler spread not evaluated"));
+            let report = BenchmarkReport {
+                schema_version: "hymt-benchmark-results/v1".into(),
+                metadata: metadata.clone(),
+                records: Vec::new(),
+                summaries: vec![summary.clone()],
+                gates: vec![failure],
+            };
+            assert_eq!(
+                serde_json::to_value(&report).unwrap()["gates"][0]["status"],
+                "failed"
+            );
+            assert!(markdown_report(&report).contains("| sampler-compatibility | failed |"));
+        }
+        summary.truncation_rate = 0.0;
+        let result = sampler_gate(&[summary], &gates);
+        assert!(result.passed);
+        assert_eq!(result.status, "not-evaluated");
     }
 
     #[tokio::test]

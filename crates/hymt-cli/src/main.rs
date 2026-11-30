@@ -60,8 +60,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
 #[derive(Parser)]
 #[command(
     name = "hymt",
-    about = "Hy-MT2 translation CLI",
-    long_about = "Translate text, files, man pages, and command output via Hy-MT2.\n\
+    about = "Hy-MT translation CLI",
+    long_about = "Translate text, files, man pages, and command output via Hy-MT.\n\
                   Run without a subcommand to translate positional text or a file.",
     version = env!("HYMT_VERSION")
 )]

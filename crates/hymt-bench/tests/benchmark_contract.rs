@@ -197,3 +197,129 @@ fn explicit_generation_comparison_requires_the_exact_corpus_and_full_coverage() 
     std::fs::write(&candidate_report, serde_json::to_vec(&report).unwrap()).unwrap();
     assert!(compare().unwrap_err().to_string().contains("prompt schema"));
 }
+
+#[test]
+fn service_defaults_entry_rejects_a_sampler_with_client_overrides() {
+    let output = tempfile::tempdir().unwrap();
+    let systems = std::fs::read_to_string(repo_path("benchmarks/systems.toml")).unwrap();
+    let systems = systems.replacen(
+        "id = \"service-defaults\"\nclient_overrides = false",
+        "id = \"service-defaults\"\nclient_overrides = true\ntop_p = 0.8",
+        1,
+    );
+    let systems_path = output.path().join("systems.toml");
+    std::fs::write(&systems_path, systems).unwrap();
+    let options = RunOptions {
+        systems_path,
+        system_ids: vec!["transformers".into()],
+        ..mock_options(output.path().join("report"))
+    };
+    assert!(
+        matches!(run_service_defaults_benchmark(&options), Err(error)
+        if error.to_string().contains("service-defaults must not configure client overrides"))
+    );
+    assert!(!options.output_dir.exists());
+}
+
+#[test]
+fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
+    let output = tempfile::tempdir().unwrap();
+    let baseline_options = RunOptions {
+        system_ids: vec!["llama-cpp-q6-k".into()],
+        ..mock_options(output.path().join("baseline"))
+    };
+    let candidate_options = RunOptions {
+        system_ids: vec!["hy-mt3-q6-k".into()],
+        ..mock_options(output.path().join("candidate"))
+    };
+    let mut baseline = run_service_defaults_benchmark(&baseline_options).unwrap();
+    let mut candidate = run_service_defaults_benchmark(&candidate_options).unwrap();
+    let baseline_path = baseline_options.output_dir.join("results.json");
+    let candidate_path = candidate_options.output_dir.join("results.json");
+    let compare = |baseline: &hymt_bench::BenchmarkReport,
+                   candidate: &hymt_bench::BenchmarkReport| {
+        std::fs::write(&baseline_path, serde_json::to_vec(baseline).unwrap()).unwrap();
+        std::fs::write(&candidate_path, serde_json::to_vec(candidate).unwrap()).unwrap();
+        compare_benchmarks(
+            &baseline_options.corpus_path,
+            &baseline_path,
+            "llama-cpp-q6-k",
+            &candidate_path,
+            "hy-mt3-q6-k",
+        )
+    };
+    baseline.metadata.mode = "live".into();
+    candidate.metadata.mode = "live".into();
+    baseline.metadata.systems[0].model = Some("Hy-MT2-7B.i1-Q6_K.gguf".into());
+    baseline.metadata.systems[0].model_revision = Some("a".repeat(40));
+    baseline.metadata.systems[0].gguf_sha256 = Some("a".repeat(64));
+    candidate.metadata.systems[0].model = Some("hy-mt3-7b-q6-k".into());
+    candidate.metadata.systems[0].model_revision =
+        Some("769b1a2c00af445807aa1b623a43f21549b9feae".into());
+    candidate.metadata.systems[0].gguf_sha256 = Some("b".repeat(64));
+    assert!(compare(&baseline, &candidate).is_ok());
+
+    let mut hex_baseline = baseline.clone();
+    let mut hex_candidate = candidate.clone();
+    let revision = "769b1a2c00af445807aa1b623a43f21549b9feae";
+    hex_baseline.metadata.systems[0].model_revision = Some(revision.to_ascii_uppercase());
+    hex_candidate.metadata.systems[0].model_revision = Some(revision.into());
+    assert!(compare(&hex_baseline, &hex_candidate).is_err());
+    for (base, new, accepted) in [
+        ("ab".into(), "AB".into(), false),
+        ("named/REV".into(), "named/rev".into(), false),
+        ("769b1a2".into(), revision.into(), false),
+        ("a".repeat(39), "b".repeat(40), false),
+        ("a".repeat(40), "b".repeat(63), false),
+        ("g".repeat(40), "b".repeat(40), false),
+        ("a".repeat(64), "b".repeat(64), true),
+        ("A".repeat(64), "a".repeat(64), false),
+    ] {
+        hex_baseline.metadata.systems[0].model_revision = Some(base);
+        hex_candidate.metadata.systems[0].model_revision = Some(new);
+        assert_eq!(compare(&hex_baseline, &hex_candidate).is_ok(), accepted);
+    }
+
+    let mut same_revision = baseline.clone();
+    same_revision.metadata.systems[0].model_revision =
+        candidate.metadata.systems[0].model_revision.clone();
+    assert!(compare(&same_revision, &candidate).is_err());
+
+    let mut same = baseline.clone();
+    same.metadata.systems[0].model = candidate.metadata.systems[0].model.clone();
+    same.metadata.systems[0].model_revision = candidate.metadata.systems[0].model_revision.clone();
+    same.metadata.systems[0].gguf_sha256 = candidate.metadata.systems[0].gguf_sha256.clone();
+    assert!(compare(&same, &candidate).is_err());
+    same.metadata.systems[0].model = Some("another-label".into());
+    same.metadata.systems[0].model_revision = Some("c".repeat(40));
+    same.metadata.systems[0].gguf_sha256 = Some("B".repeat(64));
+    assert!(compare(&same, &candidate).is_err());
+
+    baseline.metadata.systems[0].advertised_models = Some(vec!["Hy-MT2-7B.i1-Q6_K.gguf".into()]);
+    assert!(compare(&baseline, &candidate).is_ok());
+    baseline.metadata.systems[0].advertised_models = Some(vec!["hy-mt3-7b-q6-k".into()]);
+    assert!(compare(&baseline, &candidate).is_err());
+    baseline.metadata.systems[0].advertised_models = None;
+
+    baseline.metadata.systems[0].resolved_props = Some(serde_json::json!({
+        "model_alias": "quality"
+    }));
+    baseline.metadata.systems[0].advertised_models =
+        Some(vec!["Hy-MT2-7B.i1-Q6_K.gguf".into(), "quality".into()]);
+    assert!(compare(&baseline, &candidate).is_ok());
+    baseline.metadata.systems[0].advertised_models = None;
+
+    baseline.metadata.systems[0].resolved_props = Some(serde_json::json!({
+        "model_alias": "hy-mt3-7b-q6-k"
+    }));
+    assert!(compare(&baseline, &candidate).is_err());
+    baseline.metadata.systems[0].resolved_props = Some(serde_json::json!({
+        "model_alias": null, "model": "hy-mt3-7b-q6-k"
+    }));
+    assert!(compare(&baseline, &candidate).is_err());
+    baseline.metadata.mode = "mock".into();
+    candidate.metadata.mode = "mock".into();
+    baseline.metadata.systems[0].model_revision = Some("ab".into());
+    candidate.metadata.systems[0].model_revision = Some("AB".into());
+    assert!(compare(&baseline, &candidate).is_ok());
+}

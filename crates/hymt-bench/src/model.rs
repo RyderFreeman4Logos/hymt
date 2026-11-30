@@ -163,6 +163,9 @@ pub struct SystemMetadata {
     pub gguf_source: Option<GgufSource>,
     pub backend_version: Option<String>,
     pub resolved_props: Option<serde_json::Value>,
+    /// IDs and aliases of the uniquely selected `/v1/models` row; older reports contain IDs or omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_models: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -34,15 +34,20 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        mt3_props = root / "mt3-props.json"
+        overrides = json.loads(mt3_props.read_text()) if mt3_props.exists() else {}
         if self.path == "/props":
-            self.reply({"build_info": "fixture-b123", "version": "llama.cpp-6000",
-                        "model_alias": "Hy-MT2-7B", "model_path": "/synthetic/model.gguf",
-                        "chat_template": "<|eos|>", "eos_token": "$", "n_ctx": 24576, "n_ctx_per_seq": 8192,
-                        "n_parallel": 3, "default_generation_settings": {"n_predict": 512,
-                        "temperature": 0.7, "top_p": 0.6, "top_k": 20, "min_p": 0.0,
-                        "repeat_penalty": 1.05, "repeat_last_n": 64}})
+            props = {"build_info": "fixture-b123", "version": "llama.cpp-6000",
+                     "model_alias": "Hy-MT2-7B", "model_path": "/synthetic/model.gguf",
+                     "chat_template": "<|eos|>", "eos_token": "$", "n_ctx": 24576, "n_ctx_per_seq": 8192,
+                     "n_parallel": 3, "default_generation_settings": {"n_predict": 512,
+                     "temperature": 0.7, "top_p": 0.6, "top_k": 20, "min_p": 0.0,
+                     "repeat_penalty": 1.05, "repeat_last_n": 64}}
+            props.update(overrides)
+            self.reply(props)
         elif self.path == "/v1/models":
-            self.reply({"data": [{"id": "Hy-MT2-7B", "aliases": ["Hy-MT2-7B"],
+            model = overrides.get("model_alias", "Hy-MT2-7B")
+            self.reply({"data": [{"id": model, "aliases": [model],
                                   "meta": {"n_ctx": 8192, "n_params": 7000000000}}]})
         else:
             self.reply({}, status=404)
@@ -74,6 +79,11 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 class Observed(cache_module._Handler):
+    def do_GET(self):
+        if self.path == "/props" and (root / "mt3-props.json").exists():
+            record("props.jsonl", self.path)
+        super().do_GET()
+
     def do_POST(self):
         if self.path == "/v1/chat/completions":
             raw = self.rfile.read(int(self.headers["Content-Length"]))

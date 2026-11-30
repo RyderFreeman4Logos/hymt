@@ -79,6 +79,8 @@ just benchmark-compare --baseline benchmarks/results/mt2-q6-run/results.json \
 
 Capture the Hy-MT2 Q4_K_M baseline with `llama-cpp-q4-k-m` for a matched Q4 comparison. Choose and record the reference for Q5_K_M explicitly. The offline comparison accepts reports from the same run mode, exact corpus and prompt schema, with one completed result per example for each selected system's `service-defaults` sampler. It emits both identities, metrics, and deltas as JSON and leaves the individual runs' thresholds intact.
 
+Live migration comparisons require distinct requested model identities, full upstream Git object IDs (40 or 64 ASCII hexadecimal characters), and GGUF hashes. Object IDs are compared without regard to hexadecimal case; symbolic and abbreviated revisions are insufficient migration evidence. Ordinary live runs retain their existing revision metadata support. Available `/props` names and requested `/v1/models` IDs or aliases must each identify exactly one model row, and it must be the same row; a legacy baseline may omit this runtime evidence. Use the server's advertised ID or unique alias; the ID may be its model path when no alias is configured. Mock comparisons remain independent of live identity attestation.
+
 ## Corpus and metrics
 
 `corpus/v1.json` has more than 50 examples across Chinese↔English prose, additional language pairs, UI text, long prose, terminology/style/context, CLI help, Markdown, JSON/YAML/TOML, mixed-language and multi-segment content, and adversarial repetition/truncation cases. The original `fiction-*` cases cover restrained dialogue, continuity, ambiguous pronouns, world-building terms, mixed language and technical notation. Rerun both generations on this exact corpus revision. Every entry declares:

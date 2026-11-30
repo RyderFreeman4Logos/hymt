@@ -1716,9 +1716,19 @@ pub async fn translate_text(
         cache_enabled: ctx.cache_enabled,
     };
     let ctx = &invocation;
-    let template_name = template.as_str();
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
+    translate_text_planned(text, target_lang, template, opts, ctx, plan).await
+}
 
+async fn translate_text_planned(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    plan: TranslationPlan,
+) -> Result<TranslationOutcome> {
+    let template_name = template.as_str();
     eprintln!(
         "Source tokens: {}; segments: {}",
         plan.source_tokens,
@@ -2046,24 +2056,66 @@ pub async fn translate_text_stream_with_mode(
     output_mode: StreamOutputMode,
     event_tx: mpsc::Sender<StreamEvent>,
 ) -> Result<TranslationOutcome> {
+    translate_text_stream_with_policy(
+        text,
+        target_lang,
+        template,
+        opts,
+        ctx,
+        StreamPolicy::Always(output_mode),
+        event_tx,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+/// Stream validated output only when the prepared translation plan has segments.
+///
+/// The returned flag reports whether output was delivered through the channel.
+/// A zero-segment plan uses buffered replay or execution and emits no events.
+pub async fn translate_text_stream_if_segments(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    event_tx: mpsc::Sender<StreamEvent>,
+) -> Result<(TranslationOutcome, bool)> {
+    translate_text_stream_with_policy(
+        text,
+        target_lang,
+        template,
+        opts,
+        ctx,
+        StreamPolicy::WithSegments,
+        event_tx,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum StreamPolicy {
+    Always(StreamOutputMode),
+    WithSegments,
+}
+
+async fn translate_text_stream_with_policy(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    policy: StreamPolicy,
+    event_tx: mpsc::Sender<StreamEvent>,
+) -> Result<(TranslationOutcome, bool)> {
     if event_tx.is_closed() {
         anyhow::bail!("stream event receiver dropped");
     }
-    // Atomic JSON has no paragraph boundary to publish. Keep a provider repair
-    // of literal link syntax behind the existing document guard as well.
-    let output_mode = if (output_mode != StreamOutputMode::Validated
-        && hymt_core::completeness::parse_json_document(text).is_some())
-        || (output_mode == StreamOutputMode::Optimistic && has_unparsed_link_syntax(text))
-    {
-        StreamOutputMode::Validated
-    } else {
-        output_mode
-    };
     let closed = event_tx.clone();
     tokio::select! {
         biased;
         // A ready completion wins over the consumer closing after AllDone.
-        result = translate_text_stream_inner(text, target_lang, template, opts, ctx, output_mode, event_tx) => result,
+        result = translate_text_stream_inner(text, target_lang, template, opts, ctx, policy, event_tx) => result,
         _ = closed.closed() => Err(anyhow!("stream event receiver dropped")),
     }
 }
@@ -2074,28 +2126,36 @@ async fn translate_text_stream_inner(
     template: &TemplateType,
     opts: &PromptOpts,
     ctx: &TranslationCtx<'_>,
-    output_mode: StreamOutputMode,
+    policy: StreamPolicy,
     event_tx: mpsc::Sender<StreamEvent>,
-) -> Result<TranslationOutcome> {
+) -> Result<(TranslationOutcome, bool)> {
+    let buffer_if_no_segments = matches!(policy, StreamPolicy::WithSegments);
     if text.is_empty() {
-        event_tx
-            .send(StreamEvent::AllDone(String::new()))
-            .await
-            .map_err(|_| anyhow!("stream event receiver dropped"))?;
-        #[cfg(test)]
-        acknowledge_terminal_consumer_exit();
-        return Ok(TranslationOutcome {
-            text: String::new(),
-            completeness_degraded_segments: Vec::new(),
-            retained_regions: Vec::new(),
-        });
+        if !buffer_if_no_segments {
+            event_tx
+                .send(StreamEvent::AllDone(String::new()))
+                .await
+                .map_err(|_| anyhow!("stream event receiver dropped"))?;
+            #[cfg(test)]
+            acknowledge_terminal_consumer_exit();
+        }
+        return Ok((
+            TranslationOutcome {
+                text: String::new(),
+                completeness_degraded_segments: Vec::new(),
+                retained_regions: Vec::new(),
+            },
+            !buffer_if_no_segments,
+        ));
     }
 
-    let output_event_tx = event_tx.clone();
     ctx.config.maybe_reload()?;
     if ctx.cache_reads_enabled() {
-        if let Ok(Some(replay)) =
+        if let Some(replay) =
             offline_replay::find_replay(text, target_lang, template, opts, ctx, true)
+                .ok()
+                .flatten()
+                .filter(|replay| !buffer_if_no_segments || replay.plan.segment_count() > 0)
         {
             let output = replay
                 .record
@@ -2117,7 +2177,17 @@ async fn translate_text_stream_inner(
             terminal.send(StreamEvent::AllDone(outcome.text.clone()));
             #[cfg(test)]
             acknowledge_terminal_consumer_exit();
-            return Ok(outcome);
+            return Ok((outcome, true));
+        }
+        if buffer_if_no_segments {
+            if let Some(replay) =
+                offline_replay::find_replay(text, target_lang, template, opts, ctx, false)
+                    .ok()
+                    .flatten()
+                    .filter(|replay| replay.plan.segment_count() == 0)
+            {
+                return replay.finish(ctx.history).map(|outcome| (outcome, false));
+            }
         }
     }
     let (config, client) = prepare_invocation(ctx).await?;
@@ -2129,14 +2199,33 @@ async fn translate_text_stream_inner(
         cache_enabled: ctx.cache_enabled,
     };
     let ctx = &invocation;
-    let template_name = template.as_str();
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
+    if buffer_if_no_segments && plan.segment_count() == 0 {
+        return translate_text_planned(text, target_lang, template, opts, ctx, plan)
+            .await
+            .map(|outcome| (outcome, false));
+    }
+    let output_mode = match policy {
+        StreamPolicy::Always(output_mode) => output_mode,
+        StreamPolicy::WithSegments => StreamOutputMode::Validated,
+    };
+    // Atomic JSON and literal links need the whole-document validation guard.
+    let output_mode = if (output_mode != StreamOutputMode::Validated
+        && hymt_core::completeness::parse_json_document(text).is_some())
+        || (output_mode == StreamOutputMode::Optimistic && has_unparsed_link_syntax(text))
+    {
+        StreamOutputMode::Validated
+    } else {
+        output_mode
+    };
+    let output_event_tx = event_tx.clone();
     let event_tx = match output_mode {
         StreamOutputMode::Validated | StreamOutputMode::Paragraph => {
             StreamEventSink::Validated(event_tx)
         }
         StreamOutputMode::Optimistic => StreamEventSink::Immediate(event_tx),
     };
+    let template_name = template.as_str();
 
     eprintln!(
         "Source tokens: {}; segments: {}",
@@ -2575,11 +2664,14 @@ async fn translate_text_stream_inner(
     terminal.send(StreamEvent::AllDone(translated.clone()));
     #[cfg(test)]
     acknowledge_terminal_consumer_exit();
-    Ok(TranslationOutcome {
-        text: translated,
-        completeness_degraded_segments: degraded_segments,
-        retained_regions,
-    })
+    Ok((
+        TranslationOutcome {
+            text: translated,
+            completeness_degraded_segments: degraded_segments,
+            retained_regions,
+        },
+        true,
+    ))
 }
 
 // ── output writing ─────────────────────────────────────────────────────────────
