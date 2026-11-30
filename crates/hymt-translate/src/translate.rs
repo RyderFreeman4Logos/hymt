@@ -631,6 +631,34 @@ pub fn plan_translation_with_policy(
     opts: &PromptOpts,
     document_policy: DocumentTranslationPolicy,
 ) -> Result<TranslationPlan> {
+    plan_translation_input(
+        text,
+        target_lang,
+        config,
+        segmenter,
+        template,
+        opts,
+        PlanningPolicy {
+            document: document_policy,
+            keep_field_placeholder_context: false,
+        },
+    )
+}
+
+struct PlanningPolicy {
+    document: DocumentTranslationPolicy,
+    keep_field_placeholder_context: bool,
+}
+
+fn plan_translation_input(
+    text: &str,
+    target_lang: &str,
+    config: &HotConfig,
+    segmenter: &Segmenter,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    policy: PlanningPolicy,
+) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
     language_spec_for_profile(target_lang, profile)?;
     let counting_profile = if profile == ModelProfile::HyMt3_7b
@@ -695,7 +723,7 @@ pub fn plan_translation_with_policy(
         });
     }
 
-    let mut doc_plan = plan_document_translation(text, target_lang, document_policy);
+    let mut doc_plan = plan_document_translation(text, target_lang, policy.document);
     let original_paragraphs = retained_original::source_paragraphs(&doc_plan);
     let source_tokens = segmenter.count_tokens(text);
     let budget_options = FinalRequestBudgetOptions {
@@ -707,7 +735,12 @@ pub fn plan_translation_with_policy(
         profile: counting_profile,
         input_capacity,
     };
-    let coherent_sections = coherent_paragraph_sections(&doc_plan, &budget_options, available)?;
+    let coherent_sections = coherent_paragraph_sections(
+        &doc_plan,
+        &budget_options,
+        available,
+        policy.keep_field_placeholder_context,
+    )?;
     let (segments, indexes, groups) =
         segment_document_plan(&mut doc_plan, segmenter, available, &coherent_sections)?;
     let fitted = fit_segments_to_final_request_budget(segments, indexes, groups, budget_options)?;
@@ -984,6 +1017,8 @@ use completeness_admission::{
 mod paragraph_stream;
 mod retained_original;
 pub use retained_original::RetainedRegion;
+mod structured_toml;
+pub use structured_toml::TomlTranslation;
 mod markdown_ownership;
 #[cfg(test)]
 use markdown_ownership::protected_markdown_block_ranges;
@@ -995,6 +1030,7 @@ fn coherent_paragraph_sections(
     document: &DocumentLanguagePlan,
     options: &FinalRequestBudgetOptions<'_>,
     source_cap: usize,
+    keep_field_placeholder_context: bool,
 ) -> Result<BTreeSet<usize>> {
     let source: String = document
         .sections
@@ -1020,11 +1056,16 @@ fn coherent_paragraph_sections(
         if section.kind != SectionKind::Paragraph
             || !section.should_translate
             || options.segmenter.count_tokens(&section.text) > source_cap
-            || !markdown_ownership::is_coherent_inline_paragraph(&section.text)
             || reference_links
                 .iter()
                 .any(|range| range.start < offset && start < range.end)
         {
+            continue;
+        }
+        let coherent = markdown_ownership::is_coherent_inline_paragraph(&section.text)
+            || (keep_field_placeholder_context
+                && structured_toml::is_placeholder_prose(&section.text));
+        if !coherent {
             continue;
         }
         let prompt = prompt_for_budget(
@@ -1717,7 +1758,7 @@ pub async fn translate_text(
     };
     let ctx = &invocation;
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
-    translate_text_planned(text, target_lang, template, opts, ctx, plan).await
+    translate_text_planned(text, target_lang, template, opts, ctx, plan, true).await
 }
 
 async fn translate_text_planned(
@@ -1727,6 +1768,7 @@ async fn translate_text_planned(
     opts: &PromptOpts,
     ctx: &TranslationCtx<'_>,
     plan: TranslationPlan,
+    record_history: bool,
 ) -> Result<TranslationOutcome> {
     let template_name = template.as_str();
     eprintln!(
@@ -1796,7 +1838,8 @@ async fn translate_text_planned(
     } else {
         "approximate"
     };
-    let estimate = if cache_hits == 0 && inference_fingerprint.is_cache_verified() {
+    let estimate = if record_history && cache_hits == 0 && inference_fingerprint.is_cache_verified()
+    {
         ctx.history
             .estimate(
                 source_tokens,
@@ -1884,6 +1927,15 @@ async fn translate_text_planned(
 
     let (translated, retained_regions) =
         retained_original::finalize(text, &plan, &mut completed, &mut degraded_segments)?;
+    degraded_segments.sort_unstable();
+    degraded_segments.dedup();
+    if !record_history {
+        return Ok(TranslationOutcome {
+            text: translated,
+            completeness_degraded_segments: degraded_segments,
+            retained_regions,
+        });
+    }
     let degraded = !retained_regions.is_empty();
     cold_generation &= !degraded;
     proof_eligible &= !degraded;
@@ -2009,8 +2061,6 @@ async fn translate_text_planned(
         }
     }
 
-    degraded_segments.sort_unstable();
-    degraded_segments.dedup();
     Ok(TranslationOutcome {
         text: translated,
         completeness_degraded_segments: degraded_segments,
@@ -2201,7 +2251,7 @@ async fn translate_text_stream_inner(
     let ctx = &invocation;
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
     if buffer_if_no_segments && plan.segment_count() == 0 {
-        return translate_text_planned(text, target_lang, template, opts, ctx, plan)
+        return translate_text_planned(text, target_lang, template, opts, ctx, plan, true)
             .await
             .map(|outcome| (outcome, false));
     }

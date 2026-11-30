@@ -3,10 +3,10 @@ mod zsh_plugin;
 #[cfg(feature = "telegram")]
 mod telegram;
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -32,6 +32,7 @@ use hymt_translate::translate::{
     translate_text_stream_with_mode, write_translation_output, StreamEvent, StreamOutputMode,
     TranslationCtx, TranslationOutcome, TranslationPlan,
 };
+use hymt_translate::TomlTranslation;
 
 // ── Known subcommand names (for smart routing) ────────────────────────────────
 
@@ -47,6 +48,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "history",
     "recall",
     "translate-doc",
+    "translate-config",
     "telegram",
     "help",
     "--help",
@@ -222,6 +224,8 @@ enum Cmd {
     /// Translate Markdown documents
     #[command(name = "translate-doc")]
     TranslateDoc(TranslateDocArgs),
+    /// Translate selected string fields in a TOML file
+    TranslateConfig(TranslateConfigArgs),
     /// Run the Telegram CN↔EN translation bot (long-poll until Ctrl+C)
     Telegram(TelegramArgs),
     /// Translate positional text or a file (default command)
@@ -405,6 +409,18 @@ struct TranslateDocArgs {
     recursive: bool,
 }
 
+#[derive(Args)]
+struct TranslateConfigArgs {
+    /// Source TOML file
+    source: PathBuf,
+    /// Exact JSON Pointer to a string value. Repeat to select more fields.
+    #[arg(long, value_name = "POINTER")]
+    field: Vec<String>,
+    /// Write the complete TOML here instead of stdout
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+}
+
 // ── telegram ──────────────────────────────────────────────────────────────────
 
 #[derive(Args)]
@@ -569,6 +585,25 @@ async fn run() -> Result<()> {
         anyhow::bail!("cache override flags conflict with exec precache");
     }
 
+    let structured_source;
+    let structured_plan = if let Some(Cmd::TranslateConfig(args)) = &cli.cmd {
+        anyhow::ensure!(
+            !cli.refresh_app_cache,
+            "translate-config bypasses caches and cannot use --refresh-app-cache"
+        );
+        anyhow::ensure!(cli.output.is_none(), "put --output after translate-config");
+        structured_source = tokio::fs::read_to_string(&args.source)
+            .await
+            .with_context(|| format!("reading {}", args.source.display()))?;
+        let plan = TomlTranslation::new(&structured_source, &args.field)?;
+        if plan.is_empty() {
+            return publish_config_translation(args.output.as_deref(), &structured_source).await;
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
     let config = HotConfig::new()?;
     eprintln!("{}", profile_startup_diagnostic(config.model_profile()?));
     if config.uses_legacy_generation_scalars() {
@@ -627,6 +662,7 @@ async fn run() -> Result<()> {
             | Some(Cmd::Man(_))
             | Some(Cmd::Info(_))
             | Some(Cmd::Estimate(_))
+            | Some(Cmd::TranslateConfig(_))
             | Some(Cmd::Exec(ExecArgs { action: None, .. }))
     ) {
         config.maybe_reload()?;
@@ -785,6 +821,23 @@ async fn run() -> Result<()> {
             )
             .await
         }
+        Some(Cmd::TranslateConfig(args)) => {
+            let plan = structured_plan.context("missing TOML translation plan")?;
+            let segmenter = make_segmenter(&config)?;
+            let history = HistoryDB::default();
+            let client = make_client_with_concurrency(&config, concurrency_override, cache_flags)?;
+            let ctx = TranslationCtx {
+                config: &config,
+                client: &client,
+                segmenter: &segmenter,
+                history: &history,
+                cache_enabled: false,
+            };
+            let translated = plan
+                .translate(target_lang, &template, &prompt_opts, &ctx)
+                .await?;
+            publish_config_translation(args.output.as_deref(), &translated).await
+        }
         Some(Cmd::Telegram(args)) => run_telegram(args, &config, cache_flags).await,
     }
 }
@@ -847,6 +900,7 @@ fn should_run_llama_cpp_props_diagnostic(command: Option<&Cmd>) -> bool {
             regenerate_claim_password: false,
         })) => true,
         Some(Cmd::Config(_))
+        | Some(Cmd::TranslateConfig(_))
         | Some(Cmd::Backend(_))
         | Some(Cmd::Tokenizer(_))
         | Some(Cmd::Estimate(_))
@@ -1902,6 +1956,19 @@ async fn run_translate_doc(
         cache_enabled: flags.cache.app_writes(config),
     };
     run_doc_translation(&args.source, &doc_opts).await
+}
+
+async fn publish_config_translation(output: Option<&Path>, text: &str) -> Result<()> {
+    match output {
+        Some(path) => write_translation_output(path, text).await,
+        None => {
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+                .context("writing TOML to stdout")
+        }
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

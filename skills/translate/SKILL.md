@@ -46,6 +46,11 @@ Use `hymt` when an agent should drive the local Hy-MT2 CLI instead of hand-writi
 - Translate a documentation tree: `hymt translate-doc docs/ --recursive`
 - `translate-doc` only accepts Markdown input and normalizes effective `zh` outputs to `.zh-cn.md`.
 
+## Translate selected TOML fields
+
+- `hymt translate-config settings.toml -l fr --field /server/message --field /pages/0/title --output settings.fr.toml` translates only the selected string values. Paths use exact JSON Pointer syntax with zero-based array indexes, `~0` for `~` and `~1` for `/`. The target defaults to `[language].primary`.
+- Omit `--output` to emit the complete file to stdout with its original newline behavior. Omit every `--field` to validate and copy the original bytes without a backend request. Selected fields must preserve recognized placeholders and URLs before publication. This command bypasses translation caches and rejects `--refresh-app-cache`.
+
 ## Template types
 
 `--template` accepts:
@@ -102,8 +107,8 @@ Related skills cover command/documentation translation:
 ## Behavior
 
 - Translation output goes to stdout; progress and status go to stderr.
-- Stdout translations end with a trailing newline.
-- File output from text, stdin, file, `batch`, and `translate-doc` uses an exclusively created temporary in the destination directory, writes and flushes all bytes, closes it, then renames it into place. Failed or cancelled writes preserve the previous file and its hard-link aliases; successful replacement leaves old aliases unchanged. Valid leaf symlinks to regular files and directory symlinks remain links. Dangling links, nonregular targets, and permission errors are rejected. Existing ordinary permission bits are retained; new files follow the process umask. ACLs, extended attributes, ownership, special mode bits, power-loss durability, and concurrent path replacement are outside this guarantee. Validated cache/history written before an output error is not rolled back.
+- Stdout translations of ordinary text end with a trailing newline. `translate-config` emits the reconstructed TOML bytes exactly.
+- File output from text, stdin, file, `batch`, `translate-doc` and `translate-config` uses an exclusively created temporary in the destination directory, writes and flushes all bytes, closes it, then renames it into place. Failed or cancelled writes preserve the previous file and its hard-link aliases; successful replacement leaves old aliases unchanged. Valid leaf symlinks to regular files and directory symlinks remain links. Dangling links, nonregular targets, and permission errors are rejected. Existing ordinary permission bits are retained; new files follow the process umask. ACLs, extended attributes, ownership, special mode bits, power-loss durability, and concurrent path replacement are outside this guarantee. Validated cache/history written before an output error is not rolled back.
 - With piped stdin, a single positional `.` is treated as a stdin placeholder so commands like `producer | hymt .` translate the pipe instead of the literal dot.
 - Explicit `-l/--lang` disables default language routing and uses the requested target for prompts, cache/history keys, and output suffixes.
 - Target-language paragraph preservation is CJK-only (`zh`, `zh-Hant`, `yue`): explicit `-l/--lang` selects the target but does not disable it. High-confidence target paragraphs are reconstructed byte-for-byte; non-Chinese targets translate every non-code paragraph. `--plan` reports each paragraph's detection metadata and translation decision.

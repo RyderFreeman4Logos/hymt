@@ -873,6 +873,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "toml_edit",
  "walkdir",
 ]
 
