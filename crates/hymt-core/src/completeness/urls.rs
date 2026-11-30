@@ -61,6 +61,7 @@ fn scan_url_ranges(
         }
         let mut end = text.len();
         let mut retained_end = start;
+        let mut attached_quote = None;
         // Each kind has its own balance; accepted URLs need not be properly nested.
         let mut balances = [0usize; 4];
         'candidate: for (relative, character) in text[start..].char_indices() {
@@ -75,6 +76,14 @@ fn scan_url_ranges(
                 boundary += 1;
             }
             scanned(UrlScanStep::Lexical, 1);
+            if let Some((quote_end, quote_boundary)) =
+                attached_quote.filter(|_| starts_quoted_url(&text[index..]))
+            {
+                // The next explicitly quoted address owns its own scan.
+                end = quote_end;
+                boundary = quote_boundary;
+                break;
+            }
             let quote_boundary = allow_quoted_urls
                 && (character == '"'
                     || (Some(character) == end_quote
@@ -84,6 +93,13 @@ fn scan_url_ranges(
             if character.is_whitespace() || quote_boundary || fullwidth_boundary {
                 end = index;
                 break;
+            }
+            if Some(character) == end_quote
+                && text[index + character.len_utf8()..].starts_with(crate::language::is_cjk_char)
+            {
+                // A single quote before unspaced prose is ambiguous until the
+                // end of the candidate. Earlier matches might be path bytes.
+                attached_quote = Some((index, boundary));
             }
             let delimiter = match character {
                 '(' | ')' => Some((0, character == ')')),
@@ -117,6 +133,10 @@ fn scan_url_ranges(
                 let candidate = text[start..end].trim_end_matches(is_trailing_url_punctuation);
                 if let Some(address) = candidate.strip_suffix(quote) {
                     retained_end = start + address.len();
+                } else if let Some((quote_end, quote_boundary)) = attached_quote {
+                    end = quote_end;
+                    boundary = quote_boundary;
+                    retained_end = end;
                 }
             }
         }
@@ -157,11 +177,14 @@ fn closes_url_quote(text: &str, quote: char) -> bool {
                     ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>'
                 )
         });
-        tail.chars().next().is_none_or(char::is_whitespace)
-            || tail
-                .strip_prefix(['\'', '‘'])
-                .is_some_and(|value| value.starts_with("http://") || value.starts_with("https://"))
+        tail.chars().next().is_none_or(char::is_whitespace) || starts_quoted_url(tail)
     })
+}
+
+fn starts_quoted_url(text: &str) -> bool {
+    let mut characters = text.chars();
+    closing_quote(characters.next()).is_some()
+        && starts_url_scheme(characters.as_str().trim_start().as_bytes())
 }
 
 fn markdown_boundaries(
@@ -264,13 +287,15 @@ fn earliest_url_scheme_start(
     let bytes = text.as_bytes();
     for index in 0..bytes.len() {
         scanned(UrlScanStep::Scheme, 1);
-        if bytes[index] == b'h'
-            && (bytes[index..].starts_with(b"http://") || bytes[index..].starts_with(b"https://"))
-        {
+        if bytes[index] == b'h' && starts_url_scheme(&bytes[index..]) {
             return Some(index);
         }
     }
     None
+}
+
+fn starts_url_scheme(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"http://") || bytes.starts_with(b"https://")
 }
 
 fn is_fullwidth_url_punctuation(character: char) -> bool {
@@ -307,6 +332,9 @@ mod tests {
             "See 'https://example.test/o'.brien!',‘https://example.test/o’brien?’ now. ",
             "Read https://example.test/o'brien too. ",
             "请打开‘https://example.test/e!’，然后继续。 ",
+            "打开‘https://example.test/o’布莱恩!’即可查看。 ",
+            "打开'https://example.test/j?'即可查看。 ",
+            "打开‘https://example.test/x!’或‘https://example.test/y?’即可。 ",
             "See *'https://example.test/f!'* now. ",
             "Read *‘ https://example.test/g! ’* now. ",
             "Finally visit https://example.test/d!"
@@ -326,6 +354,10 @@ mod tests {
                 "https://example.test/o’brien?",
                 "https://example.test/o'brien",
                 "https://example.test/e!",
+                "https://example.test/o’布莱恩!",
+                "https://example.test/j?",
+                "https://example.test/x!",
+                "https://example.test/y?",
                 "https://example.test/f!",
                 "https://example.test/g!",
                 "https://example.test/d",
