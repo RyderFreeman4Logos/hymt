@@ -81,7 +81,7 @@ Capture the Hy-MT2 Q4_K_M baseline with `llama-cpp-q4-k-m` for a matched Q4 comp
 
 Live migration comparisons require distinct requested model identities, full upstream Git object IDs (40 or 64 ASCII hexadecimal characters), and GGUF hashes. Object IDs are compared without regard to hexadecimal case; symbolic and abbreviated revisions are insufficient migration evidence. Ordinary live runs retain their existing revision metadata support. Available `/props` names and requested `/v1/models` IDs or aliases must each identify exactly one model row, and it must be the same row; a legacy baseline may omit this runtime evidence. Use the server's advertised ID or unique alias; the ID may be its model path when no alias is configured. Mock comparisons remain independent of live identity attestation.
 
-Saved live reports for the canonical Hy-MT3 system IDs must match the embedded `systems.toml` artifact pins and retain the acquisition-time `/props` alias, filename and build evidence. An alternate systems file cannot redefine these IDs for migration comparison; legacy unpinned baselines keep their existing support.
+Acquisition and saved comparison for canonical Hy-MT3 system IDs require the embedded artifact pins and `/props` evidence for the alias, filename, build, and six observable sampler defaults. Saved live baselines must retain endpoint, tokenizer, backend, and artifact identity, including the canonical backend and quantization for a canonical system ID. Every selected live record needs a positive full-response latency. First-token latency remains optional for buffered responses. If a completion reports a model name, that name must belong to the selected model row or match the requested name.
 
 ## Corpus and metrics
 

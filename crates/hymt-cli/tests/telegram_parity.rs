@@ -248,6 +248,7 @@ async fn telegram_mt3_strict_text_preflights_on_miss_and_replays_offline() {
             fixture.dir.join("mt3-props.json"),
             serde_json::to_vec(&json!({
                 "model_alias": alias, "eos_token": "<|eos|>", "chat_template": template,
+                "model_path": "/synthetic/Hy-MT3-7B-Q6_K.gguf", "build_info": "b1-074f1f3",
                 "n_ctx": 8192, "n_parallel": 1,
             }))
             .unwrap(),

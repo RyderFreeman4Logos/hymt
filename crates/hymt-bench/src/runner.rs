@@ -256,6 +256,7 @@ async fn live_records(
     systems: &[&SystemDefinition],
     run_id: &str,
 ) -> Result<(Vec<RunRecord>, Vec<SystemMetadata>)> {
+    let canonical = canonical_systems()?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -267,12 +268,24 @@ async fn live_records(
             .with_context(|| format!("{} is required for live execution", system.endpoint_env))?;
         let model =
             env_value(&system.model_env).expect("live metadata must be validated before execution");
-        let system_metadata = live_system_metadata(&client, system, &endpoint, &model).await?;
+        let pinned_definition = canonical
+            .systems
+            .iter()
+            .find(|definition| definition.id == system.id && definition.pinned_model.is_some());
+        let system_metadata =
+            live_system_metadata(&client, system, pinned_definition, &endpoint, &model).await?;
         for sampler in &system.sampler_variants {
             for example in &corpus.examples {
-                let result =
-                    execute_request(&client, system, sampler, example, &endpoint, &model, run_id)
-                        .await;
+                let result = execute_request(
+                    &client,
+                    system,
+                    sampler,
+                    example,
+                    &endpoint,
+                    &system_metadata,
+                    run_id,
+                )
+                .await;
                 let (output, finish_reason, timing, error) = match result {
                     Ok(response) => (
                         response.output,
@@ -319,9 +332,14 @@ async fn execute_request(
     sampler: &SamplerVariant,
     example: &Example,
     endpoint: &str,
-    model: &str,
+    identity: &SystemMetadata,
     run_id: &str,
 ) -> Result<LiveResponse> {
+    let model = identity
+        .model
+        .as_deref()
+        .ok_or_else(|| anyhow!("no requested model for {}", identity.id))?;
+    let advertised_models = identity.advertised_models.as_deref().unwrap_or_default();
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.to_owned()));
     body.insert("stream".into(), Value::Bool(true));
@@ -368,6 +386,7 @@ async fn execute_request(
         .is_some_and(|value| value.contains("text/event-stream"));
     if !streaming {
         let value: Value = response.json().await?;
+        validate_completion_model(&value, model, advertised_models)?;
         let output = completion_content(&value)
             .ok_or_else(|| anyhow!("backend response did not include completion content"))?;
         let finish_reason = completion_finish_reason(&value);
@@ -380,7 +399,11 @@ async fn execute_request(
         });
     }
     let mut stream = response.bytes_stream();
-    let mut completion = StreamCompletion::default();
+    let mut completion = StreamCompletion {
+        model,
+        advertised_models,
+        ..StreamCompletion::default()
+    };
     while let Some(chunk) = stream.next().await {
         completion.push_chunk(&chunk?, start)?;
     }
@@ -394,8 +417,27 @@ fn require_direct_response(response: &reqwest::Response) -> Result<()> {
     Ok(())
 }
 
+fn validate_completion_model(
+    value: &Value,
+    model: &str,
+    advertised_models: &[String],
+) -> Result<()> {
+    let Some(reported) = value.get("model") else {
+        return Ok(());
+    };
+    let reported = reported
+        .as_str()
+        .ok_or_else(|| anyhow!("backend reported a non-string completion model"))?;
+    if reported != model && !advertised_models.iter().any(|allowed| allowed == reported) {
+        bail!("backend reported completion model {reported:?} outside the selected model identity");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
-struct StreamCompletion {
+struct StreamCompletion<'a> {
+    model: &'a str,
+    advertised_models: &'a [String],
     pending: Vec<u8>,
     output: String,
     finish_reason: Option<String>,
@@ -403,7 +445,7 @@ struct StreamCompletion {
     done: bool,
 }
 
-impl StreamCompletion {
+impl StreamCompletion<'_> {
     fn push_chunk(&mut self, bytes: &[u8], start: Instant) -> Result<()> {
         for part in bytes.split_inclusive(|&byte| byte == b'\n') {
             self.pending.extend_from_slice(part);
@@ -422,6 +464,7 @@ impl StreamCompletion {
                 }
                 let value: Value =
                     serde_json::from_str(data).context("parse streamed backend event")?;
+                validate_completion_model(&value, self.model, self.advertised_models)?;
                 if value.get("error").is_some() {
                     bail!("backend reported an error in the completion stream");
                 }
@@ -579,6 +622,7 @@ fn timing_for(output: &str, latency_ms: f64, first_token_latency_ms: Option<f64>
 async fn live_system_metadata(
     client: &reqwest::Client,
     system: &SystemDefinition,
+    pinned_definition: Option<&SystemDefinition>,
     endpoint: &str,
     effective_model: &str,
 ) -> Result<SystemMetadata> {
@@ -603,9 +647,13 @@ async fn live_system_metadata(
         }
         _ => None,
     };
-    validate_pinned_runtime(system, resolved_props.as_ref())?;
     let mut metadata = system_metadata(system, true, resolved_props);
     metadata.model = Some(effective_model.to_owned());
+    if let Some(definition) = pinned_definition {
+        validate_canonical_report(definition, &metadata)?;
+    } else {
+        validate_pinned_runtime(system, metadata.resolved_props.as_ref())?;
+    }
     if let Ok(response) = client
         .get(format!("{base}/v1/models"))
         .header("Cache-Control", "no-store")
@@ -697,17 +745,17 @@ fn validate_pinned_runtime(system: &SystemDefinition, props: Option<&Value>) -> 
     Ok(())
 }
 
-fn validate_pinned_report(system: &SystemDefinition, metadata: &SystemMetadata) -> Result<()> {
-    let Some(pinned) = &system.pinned_model else {
-        return Ok(());
-    };
+fn validate_canonical_report(system: &SystemDefinition, metadata: &SystemMetadata) -> Result<()> {
     if !metadata.endpoint_configured
         || metadata.backend != system.backend
         || metadata.quantization != system.quantization
-        || metadata.gguf_source.as_ref() != Some(&pinned.gguf_source)
+        || system
+            .pinned_model
+            .as_ref()
+            .is_some_and(|pin| metadata.gguf_source.as_ref() != Some(&pin.gguf_source))
     {
         bail!(
-            "report identity does not match the canonical pinned system {}",
+            "report identity does not match the canonical system {}",
             system.id
         );
     }
@@ -734,9 +782,41 @@ fn validate_pinned_report(system: &SystemDefinition, metadata: &SystemMetadata) 
         fields
             .iter()
             .find(|(key, _)| *key == name)
-            .and_then(|(_, value)| value.cloned())
+            .and_then(|(_, value)| value.filter(|value| !value.trim().is_empty()))
+            .cloned()
     })?;
-    validate_pinned_runtime(system, metadata.resolved_props.as_ref())
+    let props = metadata.resolved_props.as_ref();
+    validate_pinned_runtime(system, props)?;
+    if system.pinned_model.is_some() {
+        let params = props.and_then(|value| value.pointer("/default_generation_settings/params"));
+        let sampler = |field| params.and_then(|value| value.get(field));
+        for (field, expected) in [
+            ("temperature", 0.7_f64),
+            ("top_p", 0.6),
+            ("min_p", 0.0),
+            ("repeat_penalty", 1.05),
+        ] {
+            // llama.cpp can serialize a rounded f32 as a wider JSON number.
+            let tolerance = expected.abs() * f64::from(f32::EPSILON);
+            if !sampler(field)
+                .and_then(Value::as_f64)
+                .is_some_and(|actual| (actual - expected).abs() <= tolerance)
+            {
+                bail!("system {} /props sampler {field} does not attest the service default {expected}", system.id);
+            }
+        }
+        for (field, expected) in [("top_k", 20), ("repeat_last_n", 64)] {
+            if sampler(field).and_then(Value::as_i64) != Some(expected) {
+                bail!("system {} /props sampler {field} does not attest the service default {expected}", system.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_systems() -> Result<SystemsConfig> {
+    toml::from_str(include_str!("../../../benchmarks/systems.toml"))
+        .context("parse embedded canonical benchmark systems")
 }
 
 fn runtime_model_name(props: &Value) -> Option<&str> {
@@ -1405,19 +1485,34 @@ pub fn compare_benchmarks(
     let baseline_identity = comparison_identity(&baseline, baseline_system)?;
     let candidate_identity = comparison_identity(&candidate, candidate_system)?;
     if candidate.metadata.mode == "live" {
-        let canonical: SystemsConfig =
-            toml::from_str(include_str!("../../../benchmarks/systems.toml"))
-                .context("parse embedded canonical benchmark systems")?;
+        let canonical = canonical_systems()?;
         for system in [baseline_identity, candidate_identity] {
             if let Some(definition) = canonical
                 .systems
                 .iter()
                 .find(|definition| definition.id == system.id)
             {
-                validate_pinned_report(definition, system)?;
+                validate_canonical_report(definition, system)?;
+            } else if !system.endpoint_configured
+                || system
+                    .tokenizer_revision
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                || system
+                    .backend_version
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+            {
+                bail!(
+                    "live comparison requires endpoint configuration, tokenizer revision and backend version for {}",
+                    system.id
+                );
             }
             validate_advertised_model(system)?;
-            if system.model.as_deref().is_none_or(|value| value.is_empty())
+            if system
+                .model
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
                 || system.model_revision.as_deref().is_none_or(|value| {
                     !matches!(value.len(), 40 | 64)
                         || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1501,6 +1596,17 @@ fn service_defaults_summary(
         })?;
         if record.error.is_some() {
             bail!("example {} failed for {system_id}", record.example_id);
+        }
+        if report.metadata.mode == "live"
+            && !record
+                .timing
+                .latency_ms
+                .is_some_and(|latency| latency.is_finite() && latency > 0.0)
+        {
+            bail!(
+                "example {} lacks a valid full-response latency for {system_id}",
+                record.example_id
+            );
         }
         validate_finish_reason(record.finish_reason.as_deref())?;
         let mut record = record.clone();
@@ -1849,7 +1955,7 @@ mod tests {
             );
             let (metadata, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
-                    live_system_metadata(&client, system, &endpoint, requested),
+                    live_system_metadata(&client, system, None, &endpoint, requested),
                     async {
                         for path in ["/props", "/v1/models"] {
                             let (mut socket, _) = listener.accept().await.unwrap();
@@ -1938,59 +2044,73 @@ mod tests {
         assert_eq!(result.status, "not-evaluated");
     }
 
-    #[tokio::test]
-    async fn live_requests_bypass_proxy_and_reject_proxied_measurements() {
+    async fn wire_completion(
+        headers: &str,
+        body: &str,
+    ) -> (Result<LiveResponse>, (HashMap<String, String>, Value)) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let (result, (headers, body)) = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 async {
-                let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-                let corpus = load_corpus(&repo.join("benchmarks/corpus/v1.json")).unwrap();
-                let systems = load_systems(&repo.join("benchmarks/systems.toml")).unwrap();
-                let system = systems
-                    .systems
-                    .iter()
-                    .find(|system| system.id == "llama-cpp-q6-k")
-                    .unwrap();
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .build()
-                    .unwrap();
-                execute_request(
-                    &client,
-                    system,
-                    &system.sampler_variants[0],
-                    &corpus.examples[0],
-                    &endpoint,
-                    "test-model",
-                    "test-run",
-                )
-                .await
-            },
-            async {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut socket);
-                let mut headers = HashMap::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                        break;
+                    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+                    let corpus = load_corpus(&repo.join("benchmarks/corpus/v1.json")).unwrap();
+                    let systems = load_systems(&repo.join("benchmarks/systems.toml")).unwrap();
+                    let system = systems
+                        .systems
+                        .iter()
+                        .find(|system| system.id == "llama-cpp-q6-k")
+                        .unwrap();
+                    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                    let mut identity = system_metadata(system, true, None);
+                    identity.model = Some("test-model".into());
+                    identity.advertised_models =
+                        Some(vec!["test-model".into(), "test-alias".into()]);
+                    execute_request(
+                        &client,
+                        system,
+                        &system.sampler_variants[0],
+                        &corpus.examples[0],
+                        &endpoint,
+                        &identity,
+                        "test-run",
+                    )
+                    .await
+                },
+                async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut headers = HashMap::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                        }
                     }
-                    if let Some((name, value)) = line.split_once(':') {
-                        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-                    }
-                }
-                let mut body = vec![0; headers["content-length"].parse().unwrap()];
-                reader.read_exact(&mut body).await.unwrap();
-                socket.write_all(b"HTTP/1.1 200 OK\r\nX-Hymt-Cache: BYPASS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                (headers, serde_json::from_slice::<Value>(&body).unwrap())
-            },
+                    let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                    reader.read_exact(&mut body).await.unwrap();
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    (headers, serde_json::from_slice::<Value>(&body).unwrap())
+                },
             )
-        }).await.unwrap();
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_requests_bypass_proxy_and_reject_proxied_measurements() {
+        let (result, (headers, body)) = wire_completion("X-Hymt-Cache: BYPASS\r\n", "").await;
         assert!(matches!(result, Err(error) if error.to_string().contains("direct backend")));
         assert_eq!(headers["cache-control"], "no-store");
         assert_eq!(headers["x-hymt-cache-bypass"], "1");
@@ -1998,6 +2118,47 @@ mod tests {
         assert_eq!(body["cache_prompt"], false);
         assert_eq!(body["max_tokens"], 4096);
         assert!(body.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn live_completions_reject_models_other_than_selected_identity() {
+        let completion =
+            r#""choices":[{"message":{"content":"translated"},"finish_reason":"stop"}]"#;
+        let first_event =
+            "data: {\"model\":\"test-model\",\"choices\":[{\"delta\":{\"content\":\"translated\"}}]}\n\n";
+        let mut unexpected = Vec::new();
+        let responses = [
+            (None, true),
+            (Some("test-model"), true),
+            (Some("test-alias"), true),
+            (Some("wrong"), false),
+        ];
+        for (model, expected) in responses {
+            let json = match model {
+                Some(model) => format!("{{\"model\":\"{model}\",{completion}}}"),
+                None => format!("{{{completion}}}"),
+            };
+            let (result, _) = wire_completion("Content-Type: application/json\r\n", &json).await;
+            if result.is_ok() != expected {
+                unexpected.push(format!("buffered model={model:?}"));
+            }
+        }
+        for (model, expected) in responses {
+            let model_field = model
+                .map(|name| format!("\"model\":\"{name}\","))
+                .unwrap_or_default();
+            let sse = format!(
+                "{first_event}data: {{{model_field}\"choices\":[{{\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let (result, _) = wire_completion("Content-Type: text/event-stream\r\n", &sse).await;
+            if result.is_ok() != expected {
+                unexpected.push(format!("later stream model={model:?}"));
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "unexpected model evidence: {unexpected:?}"
+        );
     }
 
     #[test]

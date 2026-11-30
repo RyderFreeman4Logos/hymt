@@ -118,7 +118,8 @@ fn hy_mt3_profile_caps_requests_and_separates_candidate_fingerprints() {
                 assert!(!config.inference_fingerprint("default", "").unwrap().is_cache_verified());
                 let mut props = serde_json::json!({
                         "model_alias": alias,
-                        "build_info": "074f1f3f",
+                        "build_info": profile.llama_cpp_runtime_build().unwrap(),
+                        "model_path": format!("/models/{}", profile.gguf_filename(alias).unwrap()),
                         "total_slots": 2,
                         "eos_token": "<|eos|>",
                         "default_generation_settings": {
@@ -148,6 +149,12 @@ fn hy_mt3_profile_caps_requests_and_separates_candidate_fingerprints() {
                 assert_eq!(fields["quantization"], profile.gguf_sha256(alias).unwrap());
                 assert_eq!(fields["profile_assets"]["chat_template_sha256"], profile.chat_template_sha256().unwrap());
                 assert!(fingerprints.insert(fingerprint.hash().to_owned()));
+                for (field, value) in [("model_path", "/models/other.gguf"), ("build_info", "fixture-b123")] {
+                    let mut contradicted = props.clone();
+                    contradicted[field] = value.into();
+                    config.set_backend_runtime_info(BackendRuntimeInfo::from_llama_cpp_props(&contradicted, 1).unwrap());
+                    assert!(!config.inference_fingerprint("default", "").unwrap().is_cache_verified(), "{alias}: {field}");
+                }
             },
         );
     }

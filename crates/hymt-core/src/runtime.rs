@@ -7,6 +7,8 @@ use crate::config::GenerationBackend;
 use crate::model_profile::ModelProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::ffi::OsStr;
+use std::path::Path;
 
 /// Whether a backend response was sufficiently well formed to be used as runtime evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,9 +185,19 @@ impl BackendRuntimeInfo {
             model_metadata.insert("model_path".into(), path.into());
         }
         let mt3 = ModelProfile::HyMt3_7b;
-        if served_model
-            .as_deref()
+        // Strict MT3 evidence requires the captured raw fields, independent of
+        // generic parser precedence. `build` describes the same executable as
+        // `build_info`, so an explicit non-null value must agree. In contrast,
+        // `model` can be a path and need not equal the announced `model_alias`.
+        if object
+            .get("model_alias")
+            .and_then(Value::as_str)
             .is_some_and(|alias| mt3.gguf_sha256(alias).is_some())
+            && object.get("build_info").and_then(Value::as_str) == mt3.llama_cpp_runtime_build()
+            && object
+                .get("build")
+                .filter(|value| !value.is_null())
+                .is_none_or(|value| value.as_str() == mt3.llama_cpp_runtime_build())
             && eos_token.as_deref() == Some("<|eos|>")
             && chat_template.is_some_and(|template| mt3.matches_chat_template(template))
         {
@@ -227,18 +239,27 @@ impl BackendRuntimeInfo {
         })
     }
 
-    /// Verified observation of a known Hy-MT3 GGUF alias and its pinned framing.
+    /// Verified observation of a pinned Hy-MT3 alias, candidate basename,
+    /// supported executable build, template and EOS. This does not hash remote weights.
     pub fn attests_hy_mt3(&self, configured_model: &str) -> bool {
+        let profile = ModelProfile::HyMt3_7b;
         self.backend == GenerationBackend::LlamaCpp
             && self.is_verified()
-            && self.build.as_ref().is_some_and(|build| !build.is_empty())
+            && self.build.as_deref() == profile.llama_cpp_runtime_build()
             && self.served_model.as_deref().is_some_and(|alias| {
                 (configured_model.is_empty() || alias == configured_model)
-                    && ModelProfile::HyMt3_7b.gguf_sha256(alias).is_some()
+                    && profile.gguf_filename(alias).is_some_and(|filename| {
+                        self.model_metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get("model_path"))
+                            .and_then(Value::as_str)
+                            .and_then(|path| Path::new(path).file_name())
+                            == Some(OsStr::new(filename))
+                    })
             })
             && self.model_metadata.as_ref().is_some_and(|metadata| {
                 metadata.get("chat_template_sha256").and_then(Value::as_str)
-                    == ModelProfile::HyMt3_7b.chat_template_sha256()
+                    == profile.chat_template_sha256()
                     && metadata.get("eos_token").and_then(Value::as_str) == Some("<|eos|>")
             })
     }

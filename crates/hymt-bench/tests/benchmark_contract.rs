@@ -23,6 +23,18 @@ fn mock_options(output_dir: PathBuf) -> RunOptions {
     }
 }
 
+fn mark_fixture_live(report: &mut hymt_bench::BenchmarkReport) {
+    report.metadata.mode = "live".into();
+    for identity in &mut report.metadata.systems {
+        identity.endpoint_configured = true;
+        identity.tokenizer_revision = Some("fixture-tokenizer-revision".into());
+        identity.backend_version = Some("fixture-backend-version".into());
+    }
+    for record in &mut report.records {
+        record.timing.latency_ms = Some(25.0);
+    }
+}
+
 #[test]
 fn corpus_is_versioned_diverse_and_valid() {
     let corpus = load_corpus(&repo_path("benchmarks/corpus/v1.json")).unwrap();
@@ -327,8 +339,8 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
             "unconfigured-candidate",
         )
     };
-    baseline.metadata.mode = "live".into();
-    candidate.metadata.mode = "live".into();
+    mark_fixture_live(&mut baseline);
+    mark_fixture_live(&mut candidate);
     baseline.metadata.systems[0].model = Some("Hy-MT2-7B.i1-Q6_K.gguf".into());
     baseline.metadata.systems[0].model_revision = Some("a".repeat(40));
     baseline.metadata.systems[0].gguf_sha256 = Some("a".repeat(64));
@@ -336,7 +348,56 @@ fn live_comparison_rejects_same_weights_and_contradictory_runtime_identity() {
     candidate.metadata.systems[0].model_revision =
         Some("769b1a2c00af445807aa1b623a43f21549b9feae".into());
     candidate.metadata.systems[0].gguf_sha256 = Some("b".repeat(64));
-    assert!(compare(&baseline, &candidate).is_ok());
+    let comparison = compare(&baseline, &candidate).unwrap();
+    assert_eq!(comparison["latency_p50_ms_delta"], 0.0);
+    assert_eq!(comparison["latency_p95_ms_delta"], 0.0);
+    assert!(comparison["baseline"]["summary"]["first_token_latency_p50_ms"].is_null());
+
+    let mut admitted = Vec::new();
+    for field in [
+        "endpoint",
+        "backend",
+        "quantization",
+        "tokenizer",
+        "build",
+        "GGUF",
+    ] {
+        let mut changed = baseline.clone();
+        let identity = &mut changed.metadata.systems[0];
+        match field {
+            "endpoint" => identity.endpoint_configured = false,
+            "backend" => {
+                identity.backend = "vllm".into();
+                for record in &mut changed.records {
+                    record.backend = identity.backend.clone();
+                }
+            }
+            "quantization" => {
+                identity.quantization = "Q4_K_M".into();
+                for record in &mut changed.records {
+                    record.quantization = identity.quantization.clone();
+                }
+            }
+            "tokenizer" => identity.tokenizer_revision = None,
+            "build" => identity.backend_version = Some(" ".into()),
+            "GGUF" => identity.gguf_sha256 = None,
+            _ => unreachable!(),
+        }
+        if compare(&changed, &candidate).is_ok() {
+            admitted.push(field.to_owned());
+        }
+    }
+    for latency in [None, Some(0.0), Some(-1.0)] {
+        let mut changed = candidate.clone();
+        changed.records.last_mut().unwrap().timing.latency_ms = latency;
+        if compare(&baseline, &changed).is_ok() {
+            admitted.push(format!("latency={latency:?}"));
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "unsupported live evidence was admitted: {admitted:?}"
+    );
 
     let mut hex_baseline = baseline.clone();
     let mut hex_candidate = candidate.clone();
@@ -468,7 +529,7 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
         ..mock_options(output.path().join("baseline"))
     };
     let mut baseline = run_service_defaults_benchmark(&baseline_options).unwrap();
-    baseline.metadata.mode = "live".into();
+    mark_fixture_live(&mut baseline);
     baseline.metadata.systems[0].model = Some("legacy-mt2".into());
     baseline.metadata.systems[0].model_revision = Some("a".repeat(40));
     baseline.metadata.systems[0].gguf_sha256 = Some("a".repeat(64));
@@ -482,8 +543,9 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
             system_ids: vec![id.into()],
             ..mock_options(output.path().join(id))
         };
-        let mut candidate =
-            serde_json::to_value(run_service_defaults_benchmark(&options).unwrap()).unwrap();
+        let mut report = run_service_defaults_benchmark(&options).unwrap();
+        mark_fixture_live(&mut report);
+        let mut candidate = serde_json::to_value(report).unwrap();
         let definition = systems["systems"]
             .as_array()
             .unwrap()
@@ -491,7 +553,6 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
             .find(|system| system["id"].as_str() == Some(id))
             .unwrap();
         let pin = &definition["pinned_model"];
-        candidate["metadata"]["mode"] = "live".into();
         let identity = &mut candidate["metadata"]["systems"][0];
         for field in [
             "model_revision",
@@ -507,7 +568,16 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
         identity["resolved_props"] = serde_json::json!({
             "model_alias": pin["alias"].as_str().unwrap(),
             "model_path": format!("/models/{}", pin["gguf_source"]["filename"].as_str().unwrap()),
-            "build_info": pin["backend_version"].as_str().unwrap(),
+            "build_info": "b1-074f1f3",
+            "default_generation_settings": {"params": {
+                "temperature": 0.699999988079071,
+                "top_k": 20,
+                "top_p": 0.6000000238418579,
+                "min_p": 0.0,
+                "repeat_last_n": 64,
+                "repeat_penalty": 1.0499999523162842,
+                "n_predict": -1
+            }},
         });
         let candidate_path = options.output_dir.join("results.json");
         let compare = |candidate: &serde_json::Value| {
@@ -521,6 +591,34 @@ fn live_canonical_comparison_revalidates_pins_and_runtime_proof() {
             )
         };
         assert!(compare(&candidate).is_ok(), "{id}");
+        let mut absent = candidate.clone();
+        absent["metadata"]["systems"][0]["resolved_props"]
+            .as_object_mut()
+            .unwrap()
+            .remove("default_generation_settings");
+        let mut admitted = Vec::new();
+        if compare(&absent).is_ok() {
+            admitted.push("default_generation_settings");
+        }
+        for (field, value) in [
+            ("temperature", serde_json::json!(0.8)),
+            ("top_k", serde_json::json!(40)),
+            ("top_p", serde_json::json!(0.95)),
+            ("min_p", serde_json::json!(0.1)),
+            ("repeat_last_n", serde_json::json!(128)),
+            ("repeat_penalty", serde_json::json!(1.0)),
+        ] {
+            let mut changed = candidate.clone();
+            changed["metadata"]["systems"][0]["resolved_props"]["default_generation_settings"]
+                ["params"][field] = value;
+            if compare(&changed).is_ok() {
+                admitted.push(field);
+            }
+        }
+        assert!(
+            admitted.is_empty(),
+            "{id}: unsupported sampler evidence admitted: {admitted:?}"
+        );
         for (field, value) in [
             ("model", serde_json::json!("invented-model")),
             ("model_revision", serde_json::json!("d".repeat(40))),

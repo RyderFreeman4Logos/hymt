@@ -381,7 +381,7 @@ hymt telegram --regenerate-claim-password
 
 在 `[endpoint]` 中设置 `profile = "hy_mt3_7b"`、`backend = "llama_cpp"`，并以候选单元的 `--alias` 值设置 `model`。质量候选的别名为 `hy-mt3-7b-q6_k-90aa8361`。将 `[backend]` 的总上下文、槽数和 `[translation].concurrency` 与表中配置对齐。每请求最多使用 8,192 个上下文 token，其中最多生成 4,096 个 token。
 
-用 `hymt tokenizer download` 下载固定版本的分词器。精确预算要求分词器文件、服务聊天模板和 EOS 元数据匹配。目标语言从 Hy-MT2 的 38 种扩到 102 种，旧配置保留原语言范围。上游的 `zh-TR`、已有的 `zh-TW` 都映射到内部 `zh-Hant`，文件后缀仍为 `zh-hant`。
+用 `hymt tokenizer download` 下载固定版本的分词器。精确预算要求固定的分词器文件，以及匹配的 llama.cpp 元数据：服务公布的别名、候选 GGUF 文件名、受支持的构建 `b1-074f1f3`、聊天模板和 EOS。目标语言从 Hy-MT2 的 38 种扩到 102 种，旧配置保留原语言范围。上游的 `zh-TR`、已有的 `zh-TW` 都映射到内部 `zh-Hant`，文件后缀仍为 `zh-hant`。
 
 腾讯的生成配置将 `<|eos|>`（127960）和 `<|extra_5|>`（127967）都列为停止标记。候选服务通过 `--override-kv tokenizer.ggml.eot_token_id=int:127967` 在加载时让 llama.cpp 识别两者。验收时分别强制生成这两个标记，确认都在生成一个 token 后停止。GGUF 文件继续使用发布时的校验和。[固定版本的生成配置](https://huggingface.co/tencent/Hy-MT3-7B/blob/769b1a2c00af445807aa1b623a43f21549b9feae/generation_config.json)
 

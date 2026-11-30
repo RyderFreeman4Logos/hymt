@@ -75,18 +75,21 @@ const HY_MT3_7B: UpstreamSource = UpstreamSource {
 };
 
 // Xylolabs/Hy-MT3-7B-GGUF at 5e67887fe9732e6fd47f90101b5631482b3f2c91.
-const HY_MT3_GGUF: &[(&str, &str)] = &[
+const HY_MT3_GGUF: &[(&str, &str, &str)] = &[
     (
         "hy-mt3-7b-q6_k-90aa8361",
         "90aa836140f0bacf326f6d6f2ff768ea1fac395330f43dff7f2f20083c87d530",
+        "Hy-MT3-7B-Q6_K.gguf",
     ),
     (
         "hy-mt3-7b-q5_k_m-7e484d81",
         "7e484d81df7837bc8b3a5f8422b300b94b11d28d0d6820253390a2f4adbe7449",
+        "Hy-MT3-7B-Q5_K_M.gguf",
     ),
     (
         "hy-mt3-7b-q4_k_m-67d31e8e",
         "67d31e8e4de2eb89a30af8515ee38be4ddf3b9db56d12f809bd85e1637ee68b8",
+        "Hy-MT3-7B-Q4_K_M.gguf",
     ),
 ];
 const HY_MT3_ALIASES: &[&str] = &[HY_MT3_GGUF[0].0, HY_MT3_GGUF[1].0, HY_MT3_GGUF[2].0];
@@ -226,9 +229,28 @@ impl ModelProfile {
         if self == Self::HyMt3_7b {
             return HY_MT3_GGUF
                 .iter()
-                .find_map(|&(known, digest)| (known == alias).then_some(digest));
+                .find_map(|&(known, digest, _)| (known == alias).then_some(digest));
         }
         None
+    }
+
+    /// Exact candidate GGUF basename bound to a recognized artifact alias.
+    pub(crate) fn gguf_filename(self, alias: &str) -> Option<&'static str> {
+        if self == Self::HyMt3_7b {
+            return HY_MT3_GGUF
+                .iter()
+                .find_map(|&(known, _, filename)| (known == alias).then_some(filename));
+        }
+        None
+    }
+
+    /// Captured `/props.build_info` from supported llama.cpp commit
+    /// `074f1f3f730c1d17f34645d62c1859c74bedbdd8`. Other build forms are unverified.
+    pub(crate) const fn llama_cpp_runtime_build(self) -> Option<&'static str> {
+        match self {
+            Self::HyMt3_7b => Some("b1-074f1f3"),
+            _ => None,
+        }
     }
 
     /// Digest of the pinned UTF-8 chat template, where runtime verification is required.
@@ -293,6 +315,25 @@ impl ModelProfile {
 #[cfg(test)]
 mod tests {
     use super::ModelProfile;
+
+    #[test]
+    fn mt3_aliases_bind_candidate_filenames_and_the_captured_build() {
+        let profile = ModelProfile::HyMt3_7b;
+        assert_eq!(profile.llama_cpp_runtime_build(), Some("b1-074f1f3"));
+        for (alias, filename) in profile.gguf_aliases().iter().zip([
+            "Hy-MT3-7B-Q6_K.gguf",
+            "Hy-MT3-7B-Q5_K_M.gguf",
+            "Hy-MT3-7B-Q4_K_M.gguf",
+        ]) {
+            assert_eq!(profile.gguf_filename(alias), Some(filename));
+            assert!(profile.gguf_sha256(alias).is_some());
+        }
+        assert_eq!(profile.gguf_filename("unknown"), None);
+        for other in [ModelProfile::Generic, ModelProfile::HyMt2_7b] {
+            assert_eq!(other.gguf_filename(profile.gguf_aliases()[0]), None);
+            assert_eq!(other.llama_cpp_runtime_build(), None);
+        }
+    }
 
     #[test]
     fn renders_pinned_single_user_chat_templates() {
