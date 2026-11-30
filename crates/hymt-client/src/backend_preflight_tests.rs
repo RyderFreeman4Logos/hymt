@@ -85,6 +85,46 @@ async fn respond_json(socket: &mut TcpStream, body: &str) {
         .expect("write JSON response");
 }
 
+#[tokio::test]
+async fn hy_mt3_rejects_unpinned_llama_template_and_never_suppresses_end_tokens() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let original = config_for(&endpoint, false);
+    let config_source = std::fs::read_to_string(original.path()).unwrap();
+    std::fs::write(
+        original.path(),
+        config_source.replace("[endpoint]", "[endpoint]\nprofile = \"hy_mt3_7b\""),
+    )
+    .unwrap();
+    let config = HotConfig::from_path(original.path()).unwrap();
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let server = tokio::spawn(respond(
+        listener,
+        vec![r#"{"model_alias":"served-model","chat_template":"<|eos|>","eos_token":"<|eos|>"}"#],
+    ));
+
+    let report = client.refresh_backend_preflight().await.unwrap();
+    assert_eq!(
+        report.runtime.verification_status,
+        BackendVerificationStatus::Unverified
+    );
+    assert!(report
+        .runtime
+        .verification_message
+        .unwrap()
+        .contains("pinned profile"));
+    server.await.unwrap();
+
+    for end_token in [127_960, 127_967] {
+        let mut runtime = BackendRuntimeInfo::unverified(GenerationBackend::LlamaCpp, 0, "");
+        runtime.false_eos_token_id = Some(end_token);
+        config.set_backend_runtime_info(runtime);
+        let body: serde_json::Value =
+            serde_json::from_slice(&client.request_bytes("hello", false).unwrap()).unwrap();
+        assert!(body.get("logit_bias").is_none());
+    }
+}
+
 async fn respond_eos_sequence(
     listener: TcpListener,
     eos_token: &'static str,

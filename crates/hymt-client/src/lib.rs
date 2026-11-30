@@ -1,4 +1,4 @@
-//! HTTP client for the Hy-MT2 translation endpoint (OpenAI-compatible API).
+//! HTTP client for the translation endpoint (OpenAI-compatible API).
 //!
 //! Provides concurrency limiting, exponential-backoff retry on transient errors,
 //! `finish_reason == "length"` truncation detection, and SSE streaming support.
@@ -13,6 +13,7 @@ use retry::RetryBudget;
 use futures_core::Stream;
 use hymt_core::completeness::CompletionTermination;
 use hymt_core::config::{GenerationBackend, GenerationSettings, HotConfig, Setting};
+use hymt_core::model_profile::ModelProfile;
 use hymt_core::runtime::{BackendRuntimeInfo, BackendVerificationStatus};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -655,6 +656,17 @@ impl TranslationClient {
                 };
                 match parsed {
                     Ok(mut runtime) => {
+                        if backend == GenerationBackend::LlamaCpp
+                            && self.inner.config.model_profile().ok()
+                                == Some(ModelProfile::HyMt3_7b)
+                            && !runtime.attests_hy_mt3(&self.inner.config.model())
+                        {
+                            return BackendRuntimeInfo::unverified(
+                                backend,
+                                observed_at_unix_secs,
+                                "Hy-MT3 runtime model, build, chat template or EOS differs from the pinned profile",
+                            );
+                        }
                         if let Some(observed) = historical {
                             runtime.verification_status = BackendVerificationStatus::Historical;
                             runtime.observed_at_unix_secs = observed;
@@ -1108,7 +1120,11 @@ impl TranslationClient {
         let false_eos_token_id = cfg
             .backend_runtime_info()
             .filter(|runtime| runtime.backend == backend)
-            .and_then(|runtime| runtime.false_eos_token_id);
+            .and_then(|runtime| runtime.false_eos_token_id)
+            .filter(|id| {
+                cfg.model_profile().ok() != Some(ModelProfile::HyMt3_7b)
+                    || !matches!(id, 127_960 | 127_967)
+            });
         let mut payload = ChatPayload::from_generation_settings(
             prompt,
             cfg.resolved_max_output_tokens(),

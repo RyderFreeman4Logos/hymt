@@ -29,7 +29,7 @@ use hymt_core::language::is_cjk_char;
 use hymt_core::language::{
     plan_document_translation, DocumentLanguagePlan, DocumentTranslationPolicy, SectionKind,
 };
-use hymt_core::language_spec::{language_spec_or_none, LanguageFamily};
+use hymt_core::language_spec::{language_spec_for_profile, language_spec_or_none, LanguageFamily};
 use hymt_core::model_profile::ModelProfile;
 use hymt_core::templates::{build_prompt, PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
 use hymt_segment::Segmenter;
@@ -631,12 +631,51 @@ pub fn plan_translation_with_policy(
     opts: &PromptOpts,
     document_policy: DocumentTranslationPolicy,
 ) -> Result<TranslationPlan> {
+    plan_translation_input(
+        text,
+        target_lang,
+        config,
+        segmenter,
+        template,
+        opts,
+        PlanningPolicy {
+            document: document_policy,
+            keep_field_placeholder_context: false,
+        },
+    )
+}
+
+struct PlanningPolicy {
+    document: DocumentTranslationPolicy,
+    keep_field_placeholder_context: bool,
+}
+
+fn plan_translation_input(
+    text: &str,
+    target_lang: &str,
+    config: &HotConfig,
+    segmenter: &Segmenter,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    policy: PlanningPolicy,
+) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
+    language_spec_for_profile(target_lang, profile)?;
+    let counting_profile = if profile == ModelProfile::HyMt3_7b
+        && (segmenter.tokenizer_identity() != profile.tokenizer_sha256()
+            || !config
+                .backend_runtime_info()
+                .is_some_and(|runtime| runtime.attests_hy_mt3(&config.model())))
+    {
+        ModelProfile::Generic
+    } else {
+        profile
+    };
     let per_request_context = config.resolved_per_request_context() as usize;
     let max_output = config.resolved_max_output_tokens() as usize;
     let input_capacity = per_request_context.saturating_sub(max_output);
     let overhead_prompt = prompt_for_budget("", target_lang, template, opts, config)?;
-    let overhead = count_final_request(profile, segmenter, &overhead_prompt);
+    let overhead = count_final_request(counting_profile, segmenter, &overhead_prompt);
     reject_approximate_budget_if_strict(overhead.source, config)?;
 
     let base_budget = input_capacity.saturating_sub(overhead.tokens);
@@ -684,7 +723,7 @@ pub fn plan_translation_with_policy(
         });
     }
 
-    let mut doc_plan = plan_document_translation(text, target_lang, document_policy);
+    let mut doc_plan = plan_document_translation(text, target_lang, policy.document);
     let original_paragraphs = retained_original::source_paragraphs(&doc_plan);
     let source_tokens = segmenter.count_tokens(text);
     let budget_options = FinalRequestBudgetOptions {
@@ -693,10 +732,15 @@ pub fn plan_translation_with_policy(
         prompt_opts: opts,
         config,
         segmenter,
-        profile,
+        profile: counting_profile,
         input_capacity,
     };
-    let coherent_sections = coherent_paragraph_sections(&doc_plan, &budget_options, available)?;
+    let coherent_sections = coherent_paragraph_sections(
+        &doc_plan,
+        &budget_options,
+        available,
+        policy.keep_field_placeholder_context,
+    )?;
     let (segments, indexes, groups) =
         segment_document_plan(&mut doc_plan, segmenter, available, &coherent_sections)?;
     let fitted = fit_segments_to_final_request_budget(segments, indexes, groups, budget_options)?;
@@ -973,6 +1017,10 @@ use completeness_admission::{
 mod paragraph_stream;
 mod retained_original;
 pub use retained_original::RetainedRegion;
+mod structured_readable;
+pub use structured_readable::ReadableConfigTranslation;
+mod structured_toml;
+pub use structured_toml::TomlTranslation;
 mod markdown_ownership;
 #[cfg(test)]
 use markdown_ownership::protected_markdown_block_ranges;
@@ -984,6 +1032,7 @@ fn coherent_paragraph_sections(
     document: &DocumentLanguagePlan,
     options: &FinalRequestBudgetOptions<'_>,
     source_cap: usize,
+    keep_field_placeholder_context: bool,
 ) -> Result<BTreeSet<usize>> {
     let source: String = document
         .sections
@@ -1009,11 +1058,16 @@ fn coherent_paragraph_sections(
         if section.kind != SectionKind::Paragraph
             || !section.should_translate
             || options.segmenter.count_tokens(&section.text) > source_cap
-            || !markdown_ownership::is_coherent_inline_paragraph(&section.text)
             || reference_links
                 .iter()
                 .any(|range| range.start < offset && start < range.end)
         {
+            continue;
+        }
+        let coherent = markdown_ownership::is_coherent_inline_paragraph(&section.text)
+            || (keep_field_placeholder_context
+                && structured_toml::is_placeholder_prose(&section.text));
+        if !coherent {
             continue;
         }
         let prompt = prompt_for_budget(
@@ -1705,9 +1759,20 @@ pub async fn translate_text(
         cache_enabled: ctx.cache_enabled,
     };
     let ctx = &invocation;
-    let template_name = template.as_str();
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
+    translate_text_planned(text, target_lang, template, opts, ctx, plan, true).await
+}
 
+async fn translate_text_planned(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    plan: TranslationPlan,
+    record_history: bool,
+) -> Result<TranslationOutcome> {
+    let template_name = template.as_str();
     eprintln!(
         "Source tokens: {}; segments: {}",
         plan.source_tokens,
@@ -1775,7 +1840,8 @@ pub async fn translate_text(
     } else {
         "approximate"
     };
-    let estimate = if cache_hits == 0 && inference_fingerprint.is_cache_verified() {
+    let estimate = if record_history && cache_hits == 0 && inference_fingerprint.is_cache_verified()
+    {
         ctx.history
             .estimate(
                 source_tokens,
@@ -1863,6 +1929,15 @@ pub async fn translate_text(
 
     let (translated, retained_regions) =
         retained_original::finalize(text, &plan, &mut completed, &mut degraded_segments)?;
+    degraded_segments.sort_unstable();
+    degraded_segments.dedup();
+    if !record_history {
+        return Ok(TranslationOutcome {
+            text: translated,
+            completeness_degraded_segments: degraded_segments,
+            retained_regions,
+        });
+    }
     let degraded = !retained_regions.is_empty();
     cold_generation &= !degraded;
     proof_eligible &= !degraded;
@@ -1988,8 +2063,6 @@ pub async fn translate_text(
         }
     }
 
-    degraded_segments.sort_unstable();
-    degraded_segments.dedup();
     Ok(TranslationOutcome {
         text: translated,
         completeness_degraded_segments: degraded_segments,
@@ -2035,24 +2108,66 @@ pub async fn translate_text_stream_with_mode(
     output_mode: StreamOutputMode,
     event_tx: mpsc::Sender<StreamEvent>,
 ) -> Result<TranslationOutcome> {
+    translate_text_stream_with_policy(
+        text,
+        target_lang,
+        template,
+        opts,
+        ctx,
+        StreamPolicy::Always(output_mode),
+        event_tx,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+/// Stream validated output only when the prepared translation plan has segments.
+///
+/// The returned flag reports whether output was delivered through the channel.
+/// A zero-segment plan uses buffered replay or execution and emits no events.
+pub async fn translate_text_stream_if_segments(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    event_tx: mpsc::Sender<StreamEvent>,
+) -> Result<(TranslationOutcome, bool)> {
+    translate_text_stream_with_policy(
+        text,
+        target_lang,
+        template,
+        opts,
+        ctx,
+        StreamPolicy::WithSegments,
+        event_tx,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum StreamPolicy {
+    Always(StreamOutputMode),
+    WithSegments,
+}
+
+async fn translate_text_stream_with_policy(
+    text: &str,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    policy: StreamPolicy,
+    event_tx: mpsc::Sender<StreamEvent>,
+) -> Result<(TranslationOutcome, bool)> {
     if event_tx.is_closed() {
         anyhow::bail!("stream event receiver dropped");
     }
-    // Atomic JSON has no paragraph boundary to publish. Keep a provider repair
-    // of literal link syntax behind the existing document guard as well.
-    let output_mode = if (output_mode != StreamOutputMode::Validated
-        && hymt_core::completeness::parse_json_document(text).is_some())
-        || (output_mode == StreamOutputMode::Optimistic && has_unparsed_link_syntax(text))
-    {
-        StreamOutputMode::Validated
-    } else {
-        output_mode
-    };
     let closed = event_tx.clone();
     tokio::select! {
         biased;
         // A ready completion wins over the consumer closing after AllDone.
-        result = translate_text_stream_inner(text, target_lang, template, opts, ctx, output_mode, event_tx) => result,
+        result = translate_text_stream_inner(text, target_lang, template, opts, ctx, policy, event_tx) => result,
         _ = closed.closed() => Err(anyhow!("stream event receiver dropped")),
     }
 }
@@ -2063,28 +2178,36 @@ async fn translate_text_stream_inner(
     template: &TemplateType,
     opts: &PromptOpts,
     ctx: &TranslationCtx<'_>,
-    output_mode: StreamOutputMode,
+    policy: StreamPolicy,
     event_tx: mpsc::Sender<StreamEvent>,
-) -> Result<TranslationOutcome> {
+) -> Result<(TranslationOutcome, bool)> {
+    let buffer_if_no_segments = matches!(policy, StreamPolicy::WithSegments);
     if text.is_empty() {
-        event_tx
-            .send(StreamEvent::AllDone(String::new()))
-            .await
-            .map_err(|_| anyhow!("stream event receiver dropped"))?;
-        #[cfg(test)]
-        acknowledge_terminal_consumer_exit();
-        return Ok(TranslationOutcome {
-            text: String::new(),
-            completeness_degraded_segments: Vec::new(),
-            retained_regions: Vec::new(),
-        });
+        if !buffer_if_no_segments {
+            event_tx
+                .send(StreamEvent::AllDone(String::new()))
+                .await
+                .map_err(|_| anyhow!("stream event receiver dropped"))?;
+            #[cfg(test)]
+            acknowledge_terminal_consumer_exit();
+        }
+        return Ok((
+            TranslationOutcome {
+                text: String::new(),
+                completeness_degraded_segments: Vec::new(),
+                retained_regions: Vec::new(),
+            },
+            !buffer_if_no_segments,
+        ));
     }
 
-    let output_event_tx = event_tx.clone();
     ctx.config.maybe_reload()?;
     if ctx.cache_reads_enabled() {
-        if let Ok(Some(replay)) =
+        if let Some(replay) =
             offline_replay::find_replay(text, target_lang, template, opts, ctx, true)
+                .ok()
+                .flatten()
+                .filter(|replay| !buffer_if_no_segments || replay.plan.segment_count() > 0)
         {
             let output = replay
                 .record
@@ -2106,7 +2229,17 @@ async fn translate_text_stream_inner(
             terminal.send(StreamEvent::AllDone(outcome.text.clone()));
             #[cfg(test)]
             acknowledge_terminal_consumer_exit();
-            return Ok(outcome);
+            return Ok((outcome, true));
+        }
+        if buffer_if_no_segments {
+            if let Some(replay) =
+                offline_replay::find_replay(text, target_lang, template, opts, ctx, false)
+                    .ok()
+                    .flatten()
+                    .filter(|replay| replay.plan.segment_count() == 0)
+            {
+                return replay.finish(ctx.history).map(|outcome| (outcome, false));
+            }
         }
     }
     let (config, client) = prepare_invocation(ctx).await?;
@@ -2118,14 +2251,33 @@ async fn translate_text_stream_inner(
         cache_enabled: ctx.cache_enabled,
     };
     let ctx = &invocation;
-    let template_name = template.as_str();
     let plan = plan_translation(text, target_lang, ctx.config, ctx.segmenter, template, opts)?;
+    if buffer_if_no_segments && plan.segment_count() == 0 {
+        return translate_text_planned(text, target_lang, template, opts, ctx, plan, true)
+            .await
+            .map(|outcome| (outcome, false));
+    }
+    let output_mode = match policy {
+        StreamPolicy::Always(output_mode) => output_mode,
+        StreamPolicy::WithSegments => StreamOutputMode::Validated,
+    };
+    // Atomic JSON and literal links need the whole-document validation guard.
+    let output_mode = if (output_mode != StreamOutputMode::Validated
+        && hymt_core::completeness::parse_json_document(text).is_some())
+        || (output_mode == StreamOutputMode::Optimistic && has_unparsed_link_syntax(text))
+    {
+        StreamOutputMode::Validated
+    } else {
+        output_mode
+    };
+    let output_event_tx = event_tx.clone();
     let event_tx = match output_mode {
         StreamOutputMode::Validated | StreamOutputMode::Paragraph => {
             StreamEventSink::Validated(event_tx)
         }
         StreamOutputMode::Optimistic => StreamEventSink::Immediate(event_tx),
     };
+    let template_name = template.as_str();
 
     eprintln!(
         "Source tokens: {}; segments: {}",
@@ -2564,11 +2716,14 @@ async fn translate_text_stream_inner(
     terminal.send(StreamEvent::AllDone(translated.clone()));
     #[cfg(test)]
     acknowledge_terminal_consumer_exit();
-    Ok(TranslationOutcome {
-        text: translated,
-        completeness_degraded_segments: degraded_segments,
-        retained_regions,
-    })
+    Ok((
+        TranslationOutcome {
+            text: translated,
+            completeness_degraded_segments: degraded_segments,
+            retained_regions,
+        },
+        true,
+    ))
 }
 
 // ── output writing ─────────────────────────────────────────────────────────────

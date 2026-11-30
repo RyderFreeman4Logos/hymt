@@ -1226,6 +1226,9 @@ async fn local_gates_fixed_aggregate_uses_all_locked_linux_checks() {
     for name in [
         "hy-mt2-quality.service",
         "hy-mt2-throughput.service",
+        "hy-mt3-quality.service",
+        "hy-mt3-balanced.service",
+        "hy-mt3-throughput.service",
         "hy-mt2-cache.service",
         "hymt-telegram.service",
         "hymt-telegram-reload.service",
@@ -1266,7 +1269,7 @@ async fn local_gates_fixed_aggregate_uses_all_locked_linux_checks() {
     );
     assert!(stdout.contains("bash -n:"));
     assert!(stdout.contains("Parsed fixture.toml"));
-    assert!(stdout.contains("Only the two established host-specific"));
+    assert!(stdout.contains("Only the listed host-specific"));
     assert!(stdout.contains("HYMT_LOCAL_GATE_RECEIPT="));
     assert_eq!(std::fs::read_to_string(&cache_marker).unwrap(), "ran");
     std::fs::write(
@@ -1321,9 +1324,16 @@ async fn local_gates_fixed_aggregate_uses_all_locked_linux_checks() {
 async fn local_gates_service_executable_and_library_paths_are_coherent() {
     let fixture = Fixture::new().await;
     let persistent = "/home/obj/.local/share/llama-cpp-cuda";
+    let mt3 = "/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin";
     let services = fixture.repo.join("services");
     std::fs::create_dir(&services).unwrap();
-    for name in ["hy-mt2-quality.service", "hy-mt2-throughput.service"] {
+    for (name, directory) in [
+        ("hy-mt2-quality.service", persistent),
+        ("hy-mt2-throughput.service", persistent),
+        ("hy-mt3-quality.service", mt3),
+        ("hy-mt3-balanced.service", mt3),
+        ("hy-mt3-throughput.service", mt3),
+    ] {
         let source = source_root().join("services").join(name);
         let text = std::fs::read_to_string(&source).unwrap();
         let executable = text
@@ -1339,7 +1349,7 @@ async fn local_gates_service_executable_and_library_paths_are_coherent() {
             .unwrap();
         assert_eq!(
             executable,
-            format!("{persistent}/llama-server"),
+            format!("{directory}/llama-server"),
             "{name} must use the persistent backend"
         );
         assert_eq!(
@@ -1376,7 +1386,10 @@ async fn local_gates_service_executable_and_library_paths_are_coherent() {
         output.status.success(),
         "real static service validation failed"
     );
-    if Path::new(persistent).join("llama-server").is_file() {
+    if [persistent, mt3]
+        .iter()
+        .all(|directory| Path::new(directory).join("llama-server").is_file())
+    {
         assert!(
             output.stdout.is_empty() && output.stderr.is_empty(),
             "unexpected diagnostic on the provisioned host"
@@ -1388,6 +1401,24 @@ async fn local_gates_service_executable_and_library_paths_are_coherent() {
         output.stdout.len(),
         output.stderr.len()
     );
+
+    let unit = services.join("hy-mt3-quality.service");
+    let source = std::fs::read_to_string(&unit).unwrap();
+    let eot = "--override-kv tokenizer.ggml.eot_token_id=int:127967";
+    assert!(source.contains(eot));
+    for replacement in [
+        format!("# {eot}"),
+        format!("; {eot}"),
+        format!(
+            "{eot} --override-kv general.alignment=int:32,tokenizer.ggml.eot_token_id=int:127960"
+        ),
+    ] {
+        std::fs::write(&unit, source.replacen(eot, &replacement, 1)).unwrap();
+        rejected(
+            &fixture.helper("service-verify").await,
+            "hy-mt3-quality.service: ExecStart must set EOT to token 127967 exactly once",
+        );
+    }
 }
 
 #[tokio::test]

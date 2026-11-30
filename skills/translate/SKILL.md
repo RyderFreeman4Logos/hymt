@@ -46,6 +46,13 @@ Use `hymt` when an agent should drive the local Hy-MT2 CLI instead of hand-writi
 - Translate a documentation tree: `hymt translate-doc docs/ --recursive`
 - `translate-doc` only accepts Markdown input and normalizes effective `zh` outputs to `.zh-cn.md`.
 
+## Translate configuration files
+
+- `hymt translate-config settings.toml -l fr --field /server/message --field /pages/0/title --output settings.fr.toml` translates only the selected string values. Paths use exact JSON Pointer syntax with zero-based array indexes, `~0` for `~` and `~1` for `/`. The target defaults to `[language].primary`.
+- `hymt translate-config settings.yaml -l zh --readable --output settings.zh.yaml` produces a reading copy with translated string keys and values. The source extension selects YAML (`.yaml` or `.yml`), TOML, or JSON. The serializer may regenerate formatting or omit comments. Colliding translations are disambiguated with source names. The flags `--readable` and `--field` are mutually exclusive.
+- Readable YAML rejects explicit global type tags and integers outside its supported range before inference. JSON preserves exact numeric literals.
+- Omit `--output` to emit the complete document to stdout. A valid document with no selected strings passes through byte-for-byte without a backend request. Structured translations must preserve recognized placeholders and URLs before publication. This command bypasses translation caches and rejects `--refresh-app-cache`.
+
 ## Template types
 
 `--template` accepts:
@@ -102,8 +109,8 @@ Related skills cover command/documentation translation:
 ## Behavior
 
 - Translation output goes to stdout; progress and status go to stderr.
-- Stdout translations end with a trailing newline.
-- File output from text, stdin, file, `batch`, and `translate-doc` uses an exclusively created temporary in the destination directory, writes and flushes all bytes, closes it, then renames it into place. Failed or cancelled writes preserve the previous file and its hard-link aliases; successful replacement leaves old aliases unchanged. Valid leaf symlinks to regular files and directory symlinks remain links. Dangling links, nonregular targets, and permission errors are rejected. Existing ordinary permission bits are retained; new files follow the process umask. ACLs, extended attributes, ownership, special mode bits, power-loss durability, and concurrent path replacement are outside this guarantee. Validated cache/history written before an output error is not rolled back.
+- Stdout translations of ordinary text end with a trailing newline. `translate-config` emits the complete reconstructed document.
+- File output from text, stdin, file, `batch`, `translate-doc` and `translate-config` uses an exclusively created temporary in the destination directory, writes and flushes all bytes, closes it, then renames it into place. Failed or cancelled writes preserve the previous file and its hard-link aliases; successful replacement leaves old aliases unchanged. Valid leaf symlinks to regular files and directory symlinks remain links. Dangling links, nonregular targets, and permission errors are rejected. Existing ordinary permission bits are retained; new files follow the process umask. ACLs, extended attributes, ownership, special mode bits, power-loss durability, and concurrent path replacement are outside this guarantee. Validated cache/history written before an output error is not rolled back.
 - With piped stdin, a single positional `.` is treated as a stdin placeholder so commands like `producer | hymt .` translate the pipe instead of the literal dot.
 - Explicit `-l/--lang` disables default language routing and uses the requested target for prompts, cache/history keys, and output suffixes.
 - Target-language paragraph preservation is CJK-only (`zh`, `zh-Hant`, `yue`): explicit `-l/--lang` selects the target but does not disable it. High-confidence target paragraphs are reconstructed byte-for-byte; non-Chinese targets translate every non-code paragraph. `--plan` reports each paragraph's detection metadata and translation decision.
@@ -123,7 +130,7 @@ Related skills cover command/documentation translation:
 - `translate-doc` buffers results; fresh segment-cache writes wait for transport completion and ordered assembly. Cached model text is returned without content validation. Completed empty strings are cacheable; missing response slots and incomplete attempts remain failures.
 - Timing forecasts freeze before requests and require three cold observations with matching inference identity, prompt/config version and token counting units. They scale with pending model-visible source tokens. Each translation invocation uses one detached config snapshot for planning, requests, and history. Application-cache hits, shared-cache `HIT`/unknown provenance, legacy rows, transport retries, and completeness retries do not calibrate or trigger cold-generation divergence warnings. Explicit shared-cache `MISS`/`BYPASS` responses qualify only on the first transport attempt; ordinary history and recall remain available. Calibrated runs retain `[timing].divergence_threshold` (default `2.0`) warnings.
 - Config lives at `~/.config/hymt/config.toml`; `[language].primary` and `[language].secondary` configure default routing, `[translation].max_source_tokens_per_segment` caps per-segment source size, and `[completeness]` configures transport completion retries and `warn_only`. `[telegram]` configures the optional bot (disabled until `enabled = true`).
-- The tokenizer is cached at `~/.cache/hymt/tokenizer/tokenizer.json`.
-- Translation commands use the cached tokenizer with a known profile chat template when present; otherwise they visibly warn and use a conservative `2x` approximate input budget plus `64` framing tokens. Run `hymt tokenizer download` to fetch the tokenizer explicitly.
+- The tokenizer is cached at `~/.cache/hymt/tokenizer/<profile>/tokenizer.json`.
+- Translation commands use the cached tokenizer with a known profile chat template when present; otherwise they visibly warn and use a conservative `2x` approximate input budget plus `64` framing tokens. Run `hymt tokenizer download` to fetch the tokenizer explicitly. Hy-MT3 7B exact budgeting additionally requires the pinned tokenizer digest and matching llama.cpp metadata for the advertised alias, candidate GGUF basename, supported build `b1-074f1f3`, chat template and EOS.
 - Rendered translation prompts are versioned as `hy-mt2-prompts/v2`. This ID is recorded in inference fingerprints, task history, `--plan` token-budget diagnostics, and any benchmark metadata; increment it whenever model-visible prompt text changes so old cache entries and benchmark runs remain distinguishable.
 - Set `[translation].strict_token_budget = true` to reject approximate planning (including generic/unprofiled endpoints or builds without the tokenizer feature).

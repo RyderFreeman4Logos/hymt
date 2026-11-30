@@ -132,11 +132,9 @@ const BACKEND_CONTEXT_KEYS: &[&str] = &["total_context", "parallel_slots", "per_
 
 /// Canonical inference fingerprint schema. Increment this when its semantics change.
 ///
-/// Version 2 writes `null` for quantization because the current configuration has
-/// no quantization field; it never guesses an endpoint's loaded quant. Model and
-/// tokenizer source identities are likewise `null` when generic mode cannot
-/// provide them. It also records the versioned prompt contract instead of a
-/// local numeric prompt counter.
+/// Quantization is `null` without a recognized candidate artifact identity.
+/// Generic mode likewise omits model and tokenizer source identities. The
+/// fingerprint records the versioned prompt contract.
 pub const INFERENCE_FINGERPRINT_SCHEMA_VERSION: u32 = 2;
 
 /// Stable inference identity used to isolate cache and history entries.
@@ -613,7 +611,7 @@ fn uses_legacy_context_window(data: &toml::Table) -> bool {
     uses_context_window && !has_backend_context
 }
 
-fn validate_backend_context(data: &toml::Table) -> Result<(), CoreError> {
+fn validate_backend_context(data: &toml::Table, profile: ModelProfile) -> Result<(), CoreError> {
     let Some(backend) = data.get("backend") else {
         return Ok(());
     };
@@ -651,7 +649,7 @@ fn validate_backend_context(data: &toml::Table) -> Result<(), CoreError> {
                 .filter(|&value| value > 0)
                 .and_then(|value| u32::try_from(value).ok())
         })
-        .unwrap_or(16_384);
+        .unwrap_or_else(|| profile.recommended_request_context().unwrap_or(16_384));
     let parallel_slots = backend
         .get("parallel_slots")
         .and_then(toml::Value::as_integer)
@@ -766,7 +764,7 @@ fn model_profile_from_toml(data: &toml::Table) -> Result<ModelProfile, CoreError
         None => Ok(ModelProfile::Generic),
         Some(toml::Value::String(value)) => ModelProfile::parse(value).ok_or_else(|| {
             CoreError::Config(format!(
-                "endpoint.profile must be hy_mt2_1_8b, hy_mt2_7b, hy_mt2_30b_a3b, or generic, got {value:?}"
+                "endpoint.profile must be hy_mt2_1_8b, hy_mt2_7b, hy_mt2_30b_a3b, hy_mt3_7b, or generic, got {value:?}"
             ))
         }),
         Some(value) => Err(CoreError::Config(format!(
@@ -950,7 +948,7 @@ impl HotConfig {
         self.get_str("endpoint", "model", "")
     }
 
-    /// Explicit Hy-MT2 profile selected when this config session started.
+    /// Explicit model profile selected when this config session started.
     ///
     /// Profile changes on disk require a new [`HotConfig`] and are intentionally
     /// ignored by hot reload so the tokenizer and generation defaults stay aligned.
@@ -967,7 +965,12 @@ impl HotConfig {
 
     /// Legacy context setting retained as the fallback total backend context.
     pub fn context_window(&self) -> u32 {
-        self.get_positive_u32("translation", "context_window", 16384)
+        let default = self
+            .model_profile()
+            .ok()
+            .and_then(ModelProfile::recommended_request_context)
+            .unwrap_or(16_384);
+        self.get_positive_u32("translation", "context_window", default)
     }
 
     /// Total server context allocation, such as llama.cpp's `-c` value.
@@ -1016,6 +1019,11 @@ impl HotConfig {
     /// rather than promoting the configured maximum as verified service state.
     pub fn resolved_per_request_context(&self) -> u32 {
         let configured = self.per_request_context();
+        let configured = self
+            .model_profile()
+            .ok()
+            .and_then(ModelProfile::recommended_request_context)
+            .map_or(configured, |limit| configured.min(limit));
         let backend = self.generation_backend().ok();
         let runtime = self.backend_runtime_info();
         match runtime {
@@ -1047,6 +1055,11 @@ impl HotConfig {
     /// Output reservation after applying a live or retained verified server generation cap.
     pub fn resolved_max_output_tokens(&self) -> u32 {
         let configured = self.max_output_tokens();
+        let configured = if self.model_profile().ok() == Some(ModelProfile::HyMt3_7b) {
+            configured.min(ModelProfile::HyMt3_7b.recommended_max_output_tokens())
+        } else {
+            configured
+        };
         let backend = self.generation_backend().ok();
         let runtime = self.backend_runtime_info();
         match runtime {
@@ -1188,6 +1201,7 @@ impl HotConfig {
         let runtime = self
             .backend_runtime_info()
             .filter(|info| info.backend == backend);
+        let quantization = profile.gguf_sha256(&model);
         let configured_model_matches_runtime = runtime.as_ref().is_none_or(|info| {
             model.is_empty()
                 || info
@@ -1211,6 +1225,11 @@ impl HotConfig {
         let cache_verified = configured_model_matches_runtime
             && runtime_identity_is_attested
             && service_defaults_are_known
+            && (profile != ModelProfile::HyMt3_7b
+                || (quantization.is_some()
+                    && runtime
+                        .as_ref()
+                        .is_some_and(|info| info.attests_hy_mt3(&model))))
             && !(profile.is_generic()
                 && model.is_empty()
                 && runtime
@@ -1252,6 +1271,15 @@ impl HotConfig {
             "profile_id".to_owned(),
             serde_json::Value::String(profile.id().to_owned()),
         );
+        if profile == ModelProfile::HyMt3_7b {
+            fields.insert(
+                "profile_assets".to_owned(),
+                serde_json::json!({
+                    "chat_template_sha256": profile.chat_template_sha256(),
+                    "tokenizer_sha256": profile.tokenizer_sha256(),
+                }),
+            );
+        }
         fields.insert(
             "prompt".to_owned(),
             canonical_object([
@@ -1269,7 +1297,10 @@ impl HotConfig {
                 ),
             ]),
         );
-        fields.insert("quantization".to_owned(), serde_json::Value::Null);
+        fields.insert(
+            "quantization".to_owned(),
+            quantization.map_or(serde_json::Value::Null, serde_json::Value::from),
+        );
         fields.insert(
             "request".to_owned(),
             canonical_object([(
@@ -1521,7 +1552,6 @@ impl HotConfig {
                 ));
             }
         }
-        validate_backend_context(&data)?;
         let profile = self
             .state
             .read()
@@ -1529,6 +1559,7 @@ impl HotConfig {
             .profile
             .map(Ok)
             .unwrap_or_else(|| model_profile_from_toml(&data))?;
+        validate_backend_context(&data, profile)?;
         let overrides = GenerationSettings::from_toml(&data)?;
         generation_backend_from_toml(&data)?.validate_settings(&overrides)?;
         let uses_legacy_generation_scalars = uses_legacy_generation_scalars(&data);

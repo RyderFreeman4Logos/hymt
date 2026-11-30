@@ -13,7 +13,7 @@ use hymt_core::config::HotConfig;
 use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 use hymt_translate::{
-    plan_translation, translate_text, translate_text_stream, StreamEvent, TranslationCtx,
+    translate_text, translate_text_stream_if_segments, StreamEvent, TranslationCtx,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -235,10 +235,6 @@ impl EditRateLimiter {
     fn record_edit(&mut self, now: Instant) {
         self.last_edit = Some(now);
     }
-}
-
-fn should_stream_telegram(stream_enabled: bool, segment_count: usize) -> bool {
-    stream_enabled && segment_count >= 1
 }
 
 async fn publish_stream_batch<A: TelegramMessageApi>(
@@ -577,22 +573,9 @@ where
                     incoming.chat_id,
                     CHAT_ACTION_TYPING,
                     || async {
-                        let plan = plan_translation(
-                            &text,
-                            &target_lang,
-                            config,
-                            segmenter,
-                            &TemplateType::Default,
-                            &opts,
-                        )
-                        .map_err(|e| anyhow::anyhow!("translation failed: {e}"))?;
-                        let stream = should_stream_telegram(
-                            config.telegram_streaming_enabled(),
-                            plan.segment_count(),
-                        );
-                        let outcome = if stream {
+                        let result = if config.telegram_streaming_enabled() {
                             let (event_tx, event_rx) = tokio::sync::mpsc::channel(64);
-                            let translate = translate_text_stream(
+                            let translate = translate_text_stream_if_segments(
                                 &text,
                                 &target_lang,
                                 &TemplateType::Default,
@@ -606,15 +589,13 @@ where
                                 event_rx,
                                 TELEGRAM_EDIT_INTERVAL,
                             );
-                            let (outcome, ()) = tokio::try_join!(translate, deliver)
-                                .map_err(|e| anyhow::anyhow!("translation failed: {e}"))?;
-                            outcome
+                            tokio::try_join!(translate, deliver).map(|(result, ())| result)
                         } else {
                             translate_text(&text, &target_lang, &TemplateType::Default, &opts, &ctx)
                                 .await
-                                .map_err(|e| anyhow::anyhow!("translation failed: {e}"))?
+                                .map(|outcome| (outcome, false))
                         };
-                        Ok((outcome, stream))
+                        result.map_err(|e| anyhow::anyhow!("translation failed: {e}"))
                     },
                 )
                 .await;
@@ -1242,13 +1223,6 @@ mod tests {
         assert!(!scrubbed.contains(token));
         assert!(scrubbed.contains("<redacted>"));
         assert!(!scrubbed.contains("ABC-DEF"));
-    }
-
-    #[test]
-    fn telegram_streaming_requires_opt_in_and_multiple_segments() {
-        assert!(!should_stream_telegram(false, 2));
-        assert!(should_stream_telegram(true, 1));
-        assert!(should_stream_telegram(true, 2));
     }
 
     #[test]

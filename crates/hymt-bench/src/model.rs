@@ -23,6 +23,7 @@ pub struct SystemDefinition {
     #[serde(default)]
     pub gguf_sha256_env: Option<String>,
     pub backend_version_env: String,
+    pub pinned_model: Option<PinnedModel>,
     #[serde(default)]
     pub supports_min_p: bool,
     #[serde(default)]
@@ -30,6 +31,23 @@ pub struct SystemDefinition {
     #[serde(default = "default_props_path")]
     pub props_path: String,
     pub sampler_variants: Vec<SamplerVariant>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PinnedModel {
+    pub alias: String,
+    pub model_revision: String,
+    pub tokenizer_revision: String,
+    pub backend_version: String,
+    pub gguf_sha256: String,
+    pub gguf_source: GgufSource,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GgufSource {
+    pub repository: String,
+    pub revision: String,
+    pub filename: String,
 }
 
 fn default_props_path() -> String {
@@ -142,8 +160,12 @@ pub struct SystemMetadata {
     pub model_revision: Option<String>,
     pub tokenizer_revision: Option<String>,
     pub gguf_sha256: Option<String>,
+    pub gguf_source: Option<GgufSource>,
     pub backend_version: Option<String>,
     pub resolved_props: Option<serde_json::Value>,
+    /// IDs and aliases of the uniquely selected `/v1/models` row; older reports contain IDs or omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_models: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +211,7 @@ pub struct MetricSummary {
     pub truncation_rate: f64,
     pub source_language_residue_rate: Option<f64>,
     pub latency_p50_ms: Option<f64>,
+    pub latency_p95_ms: Option<f64>,
     pub first_token_latency_p50_ms: Option<f64>,
     pub throughput_chars_per_second: Option<f64>,
 }
@@ -265,6 +288,12 @@ pub fn summarize(records: &[RunRecord], corpus: &Corpus) -> Vec<MetricSummary> {
                         .filter_map(|record| record.timing.latency_ms)
                         .collect(),
                 ),
+                latency_p95_ms: percentile_95(
+                    records
+                        .iter()
+                        .filter_map(|record| record.timing.latency_ms)
+                        .collect(),
+                ),
                 first_token_latency_p50_ms: median(
                     records
                         .iter()
@@ -283,6 +312,14 @@ pub fn summarize(records: &[RunRecord], corpus: &Corpus) -> Vec<MetricSummary> {
         (&left.system_id, &left.sampler_id).cmp(&(&right.system_id, &right.sampler_id))
     });
     summaries
+}
+
+fn percentile_95(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    (values.len() * 95)
+        .div_ceil(100)
+        .checked_sub(1)
+        .and_then(|rank| values.get(rank).copied())
 }
 
 fn mean(values: impl Iterator<Item = f64>) -> f64 {

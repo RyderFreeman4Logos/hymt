@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use hymt_bench::{run_benchmark, RunMode, RunOptions};
+use hymt_bench::{
+    compare_benchmarks, run_benchmark, run_service_defaults_benchmark, RunMode, RunOptions,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,6 +20,8 @@ struct Cli {
 enum Command {
     /// Run the fixed cross-backend benchmark suite.
     Run(RunArgs),
+    /// Compare service-defaults results for two different systems without contacting a backend.
+    Compare(CompareArgs),
 }
 
 #[derive(Debug, Args)]
@@ -45,6 +49,23 @@ struct RunArgs {
     /// Restrict the run to one or more comma-separated system IDs.
     #[arg(long, value_delimiter = ',')]
     system: Vec<String>,
+    /// Run only the service-owned sampler configuration.
+    #[arg(long)]
+    service_defaults_only: bool,
+}
+
+#[derive(Debug, Args)]
+struct CompareArgs {
+    #[arg(long, default_value = "benchmarks/corpus/v1.json")]
+    corpus: PathBuf,
+    #[arg(long)]
+    baseline: PathBuf,
+    #[arg(long)]
+    baseline_system: String,
+    #[arg(long)]
+    candidate: PathBuf,
+    #[arg(long)]
+    candidate_system: String,
 }
 
 fn main() -> Result<()> {
@@ -58,7 +79,7 @@ fn main() -> Result<()> {
             } else {
                 RunMode::Mock
             };
-            let report = run_benchmark(&RunOptions {
+            let options = RunOptions {
                 corpus_path: args.corpus,
                 systems_path: args.systems,
                 gates_path: args.gates,
@@ -66,7 +87,12 @@ fn main() -> Result<()> {
                 mode,
                 baseline_path: args.baseline,
                 system_ids: args.system,
-            })?;
+            };
+            let report = if args.service_defaults_only {
+                run_service_defaults_benchmark(&options)?
+            } else {
+                run_benchmark(&options)?
+            };
             let failures = report.gates.iter().filter(|gate| !gate.passed).count();
             println!(
                 "benchmark mode={} records={} gate_failures={}",
@@ -79,6 +105,16 @@ fn main() -> Result<()> {
                     "benchmark decision gates failed; inspect report.md and results.json"
                 );
             }
+        }
+        Command::Compare(args) => {
+            let report = compare_benchmarks(
+                &args.corpus,
+                &args.baseline,
+                &args.baseline_system,
+                &args.candidate,
+                &args.candidate_system,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(())

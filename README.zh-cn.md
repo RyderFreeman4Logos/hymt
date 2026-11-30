@@ -142,6 +142,7 @@ divergence_threshold = 2.0
 |---|---|
 | `hy_mt2_1_8b` | 已使用固定的上游分词器源以及服务部署采样指导，对Hy-MT2 1.8B模型配置进行了测试。 |
 | `hy_mt2_7b` | 已测试带有固定上游分词器源及服务部署采样指导的Hy-MT2 7B模型配置。 |
+| `hy_mt3_7b` | Hy-MT3 7B 候选配置，固定上游分词器和经过校验的聊天模板。 |
 | `hy_mt2_30b_a3b` | 已对带有固定上游分词器源及服务部署采样指导的Hy-MT2 30B-A3B模型配置进行了测试。 |
 | `generic` （或省略） | 未配置模式：未测试Hy-MT2分词器或采样指导规则。 |
 
@@ -365,6 +366,27 @@ hymt telegram --regenerate-claim-password
 
 这样就能更轻松地追踪服务器设置、并发性或提示行为方面的退化问题。
 
+
+## Hy-MT3 7B 部署候选
+
+[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。优先验证 Q6_K，在目标显卡上测出实际显存峰值和翻译质量后再选生产模式。
+
+| 单元 | 量化 | KV 缓存 | 总上下文 | 槽数 | 单槽上下文 |
+|---|---|---|---:|---:|---:|
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 8,192 | 1 | 8,192 |
+| `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
+| `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
+
+按 [英文安装说明及 SHA-256 表](README.md#hy-mt3-7b-deployment-candidates)获取固定版本的权重、逐文件校验，并为当前显卡和驱动构建固定版本的 llama.cpp CUDA 后端。`just install-hy-mt3-services` 只安装单元文件并重新加载 systemd。在维护窗口内停掉当前模型单元，再启动一个候选。所有模型单元共用 Tailnet 的 8401 端口且互斥。基准测试直连 8401。通过验收后，现有共享缓存仍可从 8402 转发。如果已有缓存入口占用 8401，使用候选单元的本地 systemd drop-in 绑定现有后端地址，例如 `127.0.0.1:8403`，并直连该地址跑基准。
+
+在 `[endpoint]` 中设置 `profile = "hy_mt3_7b"`、`backend = "llama_cpp"`，并以候选单元的 `--alias` 值设置 `model`。质量候选的别名为 `hy-mt3-7b-q6_k-90aa8361`。将 `[backend]` 的总上下文、槽数和 `[translation].concurrency` 与表中配置对齐。每请求最多使用 8,192 个上下文 token，其中最多生成 4,096 个 token。
+
+用 `hymt tokenizer download` 下载固定版本的分词器。精确预算要求固定的分词器文件，以及匹配的 llama.cpp 元数据：服务公布的别名、候选 GGUF 文件名、受支持的构建 `b1-074f1f3`、聊天模板和 EOS。目标语言从 Hy-MT2 的 38 种扩到 102 种，旧配置保留原语言范围。上游的 `zh-TR`、已有的 `zh-TW` 都映射到内部 `zh-Hant`，文件后缀仍为 `zh-hant`。
+
+腾讯的生成配置将 `<|eos|>`（127960）和 `<|extra_5|>`（127967）都列为停止标记。候选服务通过 `--override-kv tokenizer.ggml.eot_token_id=int:127967` 在加载时让 llama.cpp 识别两者。验收时分别强制生成这两个标记，确认都在生成一个 token 后停止。GGUF 文件继续使用发布时的校验和。[固定版本的生成配置](https://huggingface.co/tencent/Hy-MT3-7B/blob/769b1a2c00af445807aa1b623a43f21549b9feae/generation_config.json)
+
+显存容量应以满 GPU 卸载、近上限并发、取消恢复及运行日志实测。量化别名必须与校验过的权重匹配。在同路径和同别名下替换权重时，应更换服务身份或显式清理相关缓存。保留旧配置和旧权重以便回退。回退时停候选、启动原 Hy-MT2 单元、恢复配置，并重启固定了旧模型配置的常驻客户端。原始验证结果可通过 [基准工具](benchmarks/README.md)留存。
+
 ## 通过Tailscale远程连接Hy-MT2
 
 该仓库在[`services/`](services)目录下包含两个互斥的systemd用户服务示例。`-c`表示服务级的上下文池；`--parallel`则用于将上下文分配给多个并发请求：
@@ -414,7 +436,7 @@ just pre-commit
 just pre-push-gate head
 ```
 
-快速提交钩子会检查格式以及锁定工作区的功能。完整验证流程则还包括锁定工作区的测试/检查、推理缓存相关的Python契约测试、无需Telegram的命令行界面相关测试，每个被跟踪的Shell脚本的语法检查及ShellCheck检测，三个systemd单元的静态验证，以及每个被跟踪的TOML文件的解析检查。所有诊断信息依然可见；仅在未配置好环境的主机上，才允许缺少已知模型服务单元对应的标准持久可执行文件。
+快速提交钩子会检查格式以及锁定工作区的功能。完整验证流程则还包括锁定工作区的测试/检查、推理缓存相关的Python契约测试、无需Telegram的命令行界面相关测试，每个被跟踪的Shell脚本的语法检查及ShellCheck检测，systemd单元的静态验证，以及每个被跟踪的TOML文件的解析检查。所有诊断信息依然可见；仅在未配置好环境的主机上，才允许缺少已知模型服务单元对应的标准持久可执行文件。
 
 随后获取一份独立的完整“main...HEAD”原生审查报告，该报告需显示“通过”状态且无任何可采取行动的问题。将`HYMT_LOCAL_GATE_RECEIPT`设置为该审查环节生成的私有收据路径，将`HYMT_NATIVE_REVIEW_RECEIPT`设置为[原生审查收据格式](#native-review-receipt-format)中规定的独立审查收据路径。Lefthook会将指定的HEAD版本/树结构、范围以及日志/报告内容与实际推送的特征分支更新内容进行比对；对于未发生变化的内容，推送操作不会重新执行相关检查。源代码的更改需要生成新的收据。构建产物存储在私有SSD任务目录`/mnt/ssd/mirror-rootfs/home/obj/tmp/hymt-stop-ai-20261012`中，目前没有基于GitHub Actions的托管工作流。
 

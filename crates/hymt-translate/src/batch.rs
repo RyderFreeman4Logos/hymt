@@ -13,7 +13,7 @@ use hymt_cache::history::{EstimateScope, HistoryDB, SegmentCacheScope};
 use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::language::resolve_target_language;
-use hymt_core::language_spec::normalize_language_code;
+use hymt_core::language_spec::language_spec_for_profile;
 use hymt_core::templates::{PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
 use hymt_segment::Segmenter;
 
@@ -180,7 +180,7 @@ pub async fn build_batch_plan(
         }
 
         let effective_lang = if explicit_target {
-            normalize_language_code(target_lang)?.to_owned()
+            target_lang.to_owned()
         } else {
             resolve_target_language(
                 &text,
@@ -191,6 +191,9 @@ pub async fn build_batch_plan(
             )
         };
 
+        let effective_lang = language_spec_for_profile(&effective_lang, snapshot.model_profile()?)?
+            .canonical_code
+            .to_owned();
         let suffix = target_lang_path_suffix(&effective_lang)?;
 
         // Skip files whose stem already ends with the target suffix

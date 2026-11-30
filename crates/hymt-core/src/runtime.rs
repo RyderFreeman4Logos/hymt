@@ -4,8 +4,11 @@
 //! partially upgraded or unavailable service from being mistaken for a verified one.
 
 use crate::config::GenerationBackend;
+use crate::model_profile::ModelProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::ffi::OsStr;
+use std::path::Path;
 
 /// Whether a backend response was sufficiently well formed to be used as runtime evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +86,19 @@ pub struct BackendRuntimeInfo {
     pub server_identity: Option<String>,
 }
 
+/// Check the exact llama.cpp build fields required for Hy-MT3 runtime evidence.
+pub fn matches_hy_mt3_llama_cpp_build(props: &Value) -> bool {
+    let Some(expected) = ModelProfile::HyMt3_7b.llama_cpp_runtime_build() else {
+        return false;
+    };
+    // Both fields describe the same executable. Check the raw values before
+    // the generic parser can select one field and discard a contradiction.
+    props.get("build_info").and_then(Value::as_str) == Some(expected)
+        && props
+            .get("build")
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(expected))
+}
+
 impl BackendRuntimeInfo {
     /// Create an honest failure result without fabricating endpoint metadata.
     pub fn unverified(
@@ -129,11 +145,16 @@ impl BackendRuntimeInfo {
         let served_model = optional_string_any(object, &["model_alias", "model"])?;
         let model_path = optional_string(object, "model_path")?;
         let total_context = optional_u32_any(object, &["n_ctx", "total_context"])?;
-        let per_slot_context = optional_u32_any(object, &["n_ctx_per_seq", "n_ctx_slot"])?;
-        let advertised_slots = optional_u32_any(object, &["n_parallel", "n_slots"])?;
+        let defaults = optional_object(object, "default_generation_settings")?;
+        let advertised_slots = optional_u32_any(object, &["n_parallel", "n_slots", "total_slots"])?;
+        // llama.cpp's server places the slot context in generation defaults.
+        let per_slot_context =
+            optional_u32_any(object, &["n_ctx_per_seq", "n_ctx_slot"])?.or(defaults
+                .map(|settings| optional_u32_any(settings, &["n_ctx"]))
+                .transpose()?
+                .flatten());
         let (active_slots, slot_count) = slots(object)?;
         let max_parallel_slots = advertised_slots.or(slot_count);
-        let defaults = optional_object(object, "default_generation_settings")?;
         let sampler_defaults = defaults
             .map(parse_sampler_defaults)
             .transpose()?
@@ -156,7 +177,8 @@ impl BackendRuntimeInfo {
             Some(Value::Null) | None => None,
             Some(_) => return Err("chat_template must be a string".to_owned()),
         };
-        let false_eos_token = optional_string(object, "eos_token")?.filter(|token| {
+        let eos_token = optional_string(object, "eos_token")?;
+        let false_eos_token = eos_token.clone().filter(|token| {
             // Some llama.cpp GGUF conversions advertise a single ASCII
             // punctuation `eos_token` even though the template uses a
             // `<|...|>` control marker instead. Require that contradiction so
@@ -171,12 +193,27 @@ impl BackendRuntimeInfo {
             &["supports_structured_output", "structured_output", "grammar"],
         )?;
         let supports_templates = chat_template.map(|template| !template.is_empty());
-        let model_metadata = model_path.map(|path| {
-            Value::Object(Map::from_iter([(
-                String::from("model_path"),
-                Value::String(path),
-            )]))
-        });
+        let mut model_metadata = Map::new();
+        if let Some(path) = model_path {
+            model_metadata.insert("model_path".into(), path.into());
+        }
+        let mt3 = ModelProfile::HyMt3_7b;
+        // `model` can be a path and need not equal the announced `model_alias`.
+        if object
+            .get("model_alias")
+            .and_then(Value::as_str)
+            .is_some_and(|alias| mt3.gguf_sha256(alias).is_some())
+            && matches_hy_mt3_llama_cpp_build(props)
+            && eos_token.as_deref() == Some("<|eos|>")
+            && chat_template.is_some_and(|template| mt3.matches_chat_template(template))
+        {
+            model_metadata.insert(
+                "chat_template_sha256".into(),
+                mt3.chat_template_sha256().into(),
+            );
+            model_metadata.insert("eos_token".into(), "<|eos|>".into());
+        }
+        let model_metadata = (!model_metadata.is_empty()).then_some(Value::Object(model_metadata));
         let server_identity = identity(&[
             version.as_deref(),
             build.as_deref(),
@@ -206,6 +243,31 @@ impl BackendRuntimeInfo {
             verification_message: None,
             server_identity,
         })
+    }
+
+    /// Verified observation of a pinned Hy-MT3 alias, candidate basename,
+    /// supported executable build, template and EOS. This does not hash remote weights.
+    pub fn attests_hy_mt3(&self, configured_model: &str) -> bool {
+        let profile = ModelProfile::HyMt3_7b;
+        self.backend == GenerationBackend::LlamaCpp
+            && self.is_verified()
+            && self.build.as_deref() == profile.llama_cpp_runtime_build()
+            && self.served_model.as_deref().is_some_and(|alias| {
+                (configured_model.is_empty() || alias == configured_model)
+                    && profile.gguf_filename(alias).is_some_and(|filename| {
+                        self.model_metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get("model_path"))
+                            .and_then(Value::as_str)
+                            .and_then(|path| Path::new(path).file_name())
+                            == Some(OsStr::new(filename))
+                    })
+            })
+            && self.model_metadata.as_ref().is_some_and(|metadata| {
+                metadata.get("chat_template_sha256").and_then(Value::as_str)
+                    == profile.chat_template_sha256()
+                    && metadata.get("eos_token").and_then(Value::as_str) == Some("<|eos|>")
+            })
     }
 
     /// Parse the standard OpenAI `/v1/models` response used by vLLM and generic
