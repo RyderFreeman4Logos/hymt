@@ -462,6 +462,24 @@ mod tests {
             validate_structured_text("message", source, source.trim_end_matches('\'')).is_err()
         );
 
+        let possessive = "See 'Students' guide at https://example.test'.";
+        let french = "Voir «Guide étudiant à https://example.test».";
+        assert!(validate_structured_text("message", possessive, french).is_ok());
+        assert!(validate_structured_text("message", french, possessive).is_ok());
+
+        let source = "The '90s archive uses https://example.test/items?$filter=Color%20eq%20'Red'";
+        let french = "Les archives utilisent https://example.test/items?$filter=Color%20eq%20'Red'";
+        assert!(validate_structured_text("message", source, french).is_ok());
+        assert!(
+            validate_structured_text("message", source, source.trim_end_matches('\'')).is_err()
+        );
+        let source = source.replace("'Red'", "'O''Reilly'");
+        let french = french.replace("'Red'", "'O''Reilly'");
+        assert!(validate_structured_text("message", &source, &french).is_ok());
+        assert!(
+            validate_structured_text("message", &source, source.trim_end_matches('\'')).is_err()
+        );
+
         let source = "See *'https://example.test/alerts!'* now.";
         let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
         assert!(validate_structured_text("message", source, valid).is_ok());

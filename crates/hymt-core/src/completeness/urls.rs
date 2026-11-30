@@ -82,6 +82,9 @@ fn scan_url_ranges(
         let mut retained_end = start;
         let mut attached_quote = None;
         let mut path_quotes = Vec::new();
+        let mut in_query = false;
+        let mut pending_query_escape = false;
+        let mut retained_path_close = false;
         // Each kind has its own balance; accepted URLs need not be properly nested.
         let mut balances = [0usize; 4];
         'candidate: for (relative, character) in text[start..].char_indices() {
@@ -96,7 +99,18 @@ fn scan_url_ranges(
                 boundary += 1;
             }
             scanned(UrlScanStep::Lexical, 1);
-            let path_close = close_quote(&mut path_quotes, character);
+            let path_close = if std::mem::take(&mut pending_query_escape) {
+                true
+            } else if character == '\''
+                && path_quotes.last().is_some_and(|ends| *ends == ['\''])
+                && text[index + 1..].starts_with('\'')
+            {
+                // A doubled quote is literal data inside a quoted query value.
+                pending_query_escape = true;
+                true
+            } else {
+                close_quote(&mut path_quotes, character)
+            };
             if let Some((quote_end, quote_boundary)) = attached_quote.filter(|_| {
                 !path_close
                     && (asymmetric_quote_endings(character).is_some()
@@ -128,7 +142,16 @@ fn scan_url_ranges(
                 break;
             }
             if allow_quoted_urls && !path_close {
-                path_quotes.extend(asymmetric_quote_endings(character));
+                let prefix = &text[start..index];
+                if in_query
+                    && character == '\''
+                    && (prefix.ends_with(['=', '(', ',', '?']) || prefix.ends_with("%20"))
+                {
+                    path_quotes.push(&['\'']);
+                } else {
+                    path_quotes.extend(asymmetric_quote_endings(character));
+                }
+                in_query = character == '?' || (in_query && character != '#');
             }
             if quote_tail.is_some_and(|tail| {
                 tail.starts_with(|next| {
@@ -161,13 +184,16 @@ fn scan_url_ranges(
             // Trailing punctuation is consumed; later URL bytes can retain it.
             if !is_trailing_url_punctuation(character) {
                 retained_end = index + character.len_utf8();
+                retained_path_close = path_close;
             }
         }
         if !quote_ends.is_empty() {
             let tail = text[end..].trim_start();
             if tail.starts_with(matches_quote) && !starts_quoted_url(tail) {
                 retained_end = start + retained_length(&text[start..end]);
-            } else if quote_ends.iter().any(|quote| matches!(quote, '\'' | '’')) {
+            } else if !retained_path_close
+                && quote_ends.iter().any(|quote| matches!(quote, '\'' | '’'))
+            {
                 // A Markdown or full-width boundary can fall right after the quote.
                 let candidate = text[start..end].trim_end_matches(is_trailing_url_punctuation);
                 if let Some(address) = candidate.strip_suffix(matches_quote) {
@@ -231,8 +257,7 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
             && follows_word
             && characters.peek().is_some_and(|&(index, next)| {
                 is_word_letter(next)
-                    || (character == '’'
-                        && matches!(previous, Some('s' | 'S'))
+                    || (matches!(previous, Some('s' | 'S'))
                         && next.is_whitespace()
                         && prose[index..].trim_start().starts_with(is_word_letter))
             });
