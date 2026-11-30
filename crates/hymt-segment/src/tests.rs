@@ -110,7 +110,7 @@ fn tokenizer_download_times_out_on_stalled_body() {
     });
 
     let agent = ureq::builder().timeout(Duration::from_millis(500)).build();
-    let result = crate::read_tokenizer(&agent, &url);
+    let result = crate::read_tokenizer(&agent, &url, None);
     drop(finished);
     server.join().unwrap();
     assert!(
@@ -137,13 +137,66 @@ fn tokenizer_deadline_covers_stalled_resolution() {
         .build();
 
     let result = crate::within_download_deadline(Duration::from_millis(500), move || {
-        crate::read_tokenizer(&agent, "http://tokenizer.invalid/")
+        crate::read_tokenizer(&agent, "http://tokenizer.invalid/", None)
     });
     let _ = release.send(());
     assert!(started.try_recv().is_ok());
     assert!(
         matches!(result, Err(crate::SegmentError::Download(error)) if error.contains("timed out"))
     );
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn hub_auth_is_sent_on_initial_request_only() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn authorization(connection: &mut TcpStream) -> Option<String> {
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        BufReader::new(connection)
+            .lines()
+            .map(|line| line.unwrap())
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Authorization")
+                    .then(|| value.trim().to_owned())
+            })
+    }
+
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tokenizer.json", hub.local_addr().unwrap());
+    let redirected = format!("http://{}/blob", cdn.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut initial, _) = hub.accept().unwrap();
+        assert_eq!(
+            authorization(&mut initial).as_deref(),
+            Some("Bearer synthetic")
+        );
+        write!(
+            initial,
+            "HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let (mut incoming, _) = cdn.accept().unwrap();
+        assert!(authorization(&mut incoming).is_none());
+        incoming
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+
+    let response = crate::read_tokenizer(
+        &crate::tokenizer_agent(Duration::from_secs(2)),
+        &url,
+        Some("synthetic"),
+    );
+    assert_eq!(response.unwrap(), b"ok");
+    server.join().unwrap();
 }
 
 #[test]

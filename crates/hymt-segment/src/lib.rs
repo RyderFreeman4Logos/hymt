@@ -66,13 +66,13 @@ pub fn ensure_tokenizer(
         source.revision.to_owned(),
     );
     let expected_sha256 = profile.tokenizer_sha256();
-    let bytes = if profile == ModelProfile::HyMt3_7b {
+    if profile == ModelProfile::HyMt3_7b {
         let cached = if force_download {
             None
         } else {
             verified_hub_tokenizer(&hf_hub::Cache::default().repo(repo), expected_sha256)
         };
-        match cached {
+        let bytes = match cached {
             Some(bytes) => bytes,
             None => {
                 let url = format!(
@@ -81,7 +81,8 @@ pub fn ensure_tokenizer(
                 );
                 fetch_tokenizer(url)?
             }
-        }
+        };
+        publish_tokenizer(&dest, &bytes, expected_sha256)?;
     } else {
         let api =
             hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
@@ -89,9 +90,8 @@ pub fn ensure_tokenizer(
             .repo(repo)
             .get(TOKENIZER_FILENAME)
             .map_err(|e| SegmentError::Download(e.to_string()))?;
-        std::fs::read(downloaded)?
-    };
-    publish_tokenizer(&dest, &bytes, expected_sha256)?;
+        replace_tokenizer(&dest, std::fs::File::open(downloaded)?)?;
+    }
     Ok(dest)
 }
 
@@ -115,13 +115,22 @@ fn fetch_tokenizer(url: String) -> Result<Vec<u8>, SegmentError> {
 
     // A system resolver can outlive the caller's deadline. Keep at most one such fetch per process.
     static DOWNLOAD: Mutex<()> = Mutex::new(());
-    let timeout = Duration::from_secs(30);
+    let timeout = Duration::from_secs(60);
     within_download_deadline(timeout, move || {
         let _guard = DOWNLOAD.try_lock().map_err(|_| {
             SegmentError::Download("another tokenizer download is in progress".into())
         })?;
-        read_tokenizer(&ureq::builder().timeout(timeout).build(), &url)
+        let auth = hf_hub::Cache::default().token();
+        read_tokenizer(&tokenizer_agent(timeout), &url, auth.as_deref())
     })
+}
+
+#[cfg(feature = "tokenizer")]
+fn tokenizer_agent(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::builder()
+        .timeout(timeout)
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
+        .build()
 }
 
 #[cfg(feature = "tokenizer")]
@@ -139,9 +148,16 @@ fn within_download_deadline(
 }
 
 #[cfg(feature = "tokenizer")]
-fn read_tokenizer(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, SegmentError> {
-    let response = agent
-        .get(url)
+fn read_tokenizer(
+    agent: &ureq::Agent,
+    url: &str,
+    hub_token: Option<&str>,
+) -> Result<Vec<u8>, SegmentError> {
+    let mut request = agent.get(url);
+    if let Some(token) = hub_token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = request
         .call()
         .map_err(|error| SegmentError::Download(error.to_string()))?;
     bounded_tokenizer_bytes(response.into_reader())
@@ -167,16 +183,22 @@ fn publish_tokenizer(
     bytes: &[u8],
     expected_sha256: Option<&str>,
 ) -> Result<(), SegmentError> {
-    use std::io::Write;
-
     if !tokenizer_digest_matches(bytes, expected_sha256) {
         return Err(SegmentError::Download("tokenizer SHA-256 mismatch".into()));
     }
+    replace_tokenizer(dest, bytes)
+}
+
+#[cfg(feature = "tokenizer")]
+fn replace_tokenizer(
+    dest: &std::path::Path,
+    mut source: impl std::io::Read,
+) -> Result<(), SegmentError> {
     let parent = dest.parent().ok_or_else(|| {
         SegmentError::Download("tokenizer cache path has no parent directory".into())
     })?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
+    std::io::copy(&mut source, &mut temp)?;
     temp.persist(dest).map_err(|error| error.error)?;
     Ok(())
 }
