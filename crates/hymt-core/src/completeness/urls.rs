@@ -205,16 +205,28 @@ fn asymmetric_quote_endings(opening: char) -> Option<&'static [char]> {
 }
 
 fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>) {
-    for character in prose.chars() {
-        if matches!(character, '\r' | '\n') {
-            surrounding.clear();
-        } else if surrounding
+    let is_word_letter =
+        |character: char| character.is_alphanumeric() && !crate::language::is_cjk_char(character);
+    let mut previous = None;
+    let mut characters = prose.chars().peekable();
+    while let Some(character) = characters.next() {
+        let is_apostrophe = matches!(character, '\'' | '’')
+            && previous.is_some_and(is_word_letter)
+            && characters.peek().copied().is_some_and(is_word_letter);
+        previous = Some(character);
+        if is_apostrophe {
+            continue;
+        }
+        if surrounding
             .last()
             .is_some_and(|ends| ends.contains(&character))
         {
             surrounding.pop();
-        } else if let Some(endings) = asymmetric_quote_endings(character) {
-            surrounding.push(endings);
+        } else {
+            let endings = quote_endings(character);
+            if !endings.is_empty() {
+                surrounding.push(endings);
+            }
         }
     }
 }

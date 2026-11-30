@@ -391,6 +391,9 @@ mod tests {
             "她写道：“请访问 https://example.test”，然后离开。",
             "Elle a écrit « Voir https://example.test».",
             "Er schrieb „Siehe https://example.test“ und ging.",
+            "She said, ‘Don’t visit https://example.test’.",
+            "She said, 'Don't visit https://example.test'.",
+            "She said, “Please\nvisit https://example.test”.",
         ] {
             assert!(
                 validate_structured_text("message", source, valid).is_ok(),
