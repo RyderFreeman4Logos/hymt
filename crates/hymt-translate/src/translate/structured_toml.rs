@@ -437,11 +437,22 @@ mod tests {
             );
         }
         let source = r#"See "https://example.test/「東京」/guide" now."#;
-        let french = "Voir «https://example.test/「東京」/guide».";
+        for valid in [
+            "Voir «https://example.test/「東京」/guide».",
+            "参照「https://example.test/「東京」/guide」。",
+        ] {
+            assert!(validate_structured_text("message", source, valid).is_ok());
+            let changed = valid.replace("/guide", "/wrong");
+            assert!(validate_structured_text("message", source, &changed).is_err());
+            assert!(validate_structured_text("message", valid, &changed).is_err());
+        }
+
+        let source =
+            "Select 'Settings' then visit https://example.test/items?$filter=Color%20eq%20'Red'";
+        let french = "Choisissez «Paramètres» puis ouvrez https://example.test/items?$filter=Color%20eq%20'Red'";
         assert!(validate_structured_text("message", source, french).is_ok());
         assert!(
-            validate_structured_text("message", source, &french.replace("/guide", "/wrong"))
-                .is_err()
+            validate_structured_text("message", source, source.trim_end_matches('\'')).is_err()
         );
 
         let source = "See *'https://example.test/alerts!'* now.";

@@ -81,6 +81,7 @@ fn scan_url_ranges(
         let mut end = text.len();
         let mut retained_end = start;
         let mut attached_quote = None;
+        let mut path_quotes = Vec::new();
         // Each kind has its own balance; accepted URLs need not be properly nested.
         let mut balances = [0usize; 4];
         'candidate: for (relative, character) in text[start..].char_indices() {
@@ -95,10 +96,12 @@ fn scan_url_ranges(
                 boundary += 1;
             }
             scanned(UrlScanStep::Lexical, 1);
+            let path_close = close_quote(&mut path_quotes, character);
             if let Some((quote_end, quote_boundary)) = attached_quote.filter(|_| {
-                asymmetric_quote_endings(character).is_some()
-                    || starts_quoted_url(&text[index..])
-                    || starts_single_quoted_label(&text[index..])
+                !path_close
+                    && (asymmetric_quote_endings(character).is_some()
+                        || starts_quoted_url(&text[index..])
+                        || starts_single_quoted_label(&text[index..]))
             }) {
                 // A new quoted phrase owns its own scan.
                 end = quote_end;
@@ -106,7 +109,7 @@ fn scan_url_ranges(
                 retained_end = start + retained_length(&text[start..end]);
                 break;
             }
-            let quote_tail = matches_quote(character)
+            let quote_tail = (!path_close && matches_quote(character))
                 .then(|| quote_prose_tail(&text[index + character.len_utf8()..]));
             let quote_boundary = allow_quoted_urls
                 && (character == '"'
@@ -117,10 +120,15 @@ fn scan_url_ranges(
                     }));
             if character.is_whitespace()
                 || quote_boundary
-                || (explicit_ends.is_empty() && is_fullwidth_url_punctuation(character))
+                || (!path_close
+                    && explicit_ends.is_empty()
+                    && is_fullwidth_url_punctuation(character))
             {
                 end = index;
                 break;
+            }
+            if allow_quoted_urls && !path_close {
+                path_quotes.extend(asymmetric_quote_endings(character));
             }
             if quote_tail.is_some_and(|tail| {
                 tail.starts_with(|next| {
@@ -204,6 +212,14 @@ fn asymmetric_quote_endings(opening: char) -> Option<&'static [char]> {
     (!endings.is_empty() && !endings.contains(&opening)).then_some(endings)
 }
 
+fn close_quote(quotes: &mut Vec<&'static [char]>, character: char) -> bool {
+    let closes = quotes.last().is_some_and(|ends| ends.contains(&character));
+    if closes {
+        quotes.pop();
+    }
+    closes
+}
+
 fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>) {
     let is_word_letter =
         |character: char| character.is_alphanumeric() && !crate::language::is_cjk_char(character);
@@ -214,7 +230,8 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
             && previous.is_some_and(is_word_letter)
             && characters.peek().is_some_and(|&(index, next)| {
                 is_word_letter(next)
-                    || (matches!(previous, Some('s' | 'S'))
+                    || (character == '’'
+                        && matches!(previous, Some('s' | 'S'))
                         && next.is_whitespace()
                         && prose[index..].trim_start().starts_with(is_word_letter))
             });
@@ -222,12 +239,7 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
         if is_apostrophe {
             continue;
         }
-        if surrounding
-            .last()
-            .is_some_and(|ends| ends.contains(&character))
-        {
-            surrounding.pop();
-        } else {
+        if !close_quote(surrounding, character) {
             let endings = quote_endings(character);
             if !endings.is_empty() {
                 surrounding.push(endings);
