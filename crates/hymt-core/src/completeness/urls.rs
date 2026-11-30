@@ -48,12 +48,31 @@ fn scan_url_ranges(
     let mut urls = Vec::new();
     let mut offset = 0;
     let mut boundary = 0;
+    let mut surrounding_quotes = Vec::new();
     while let Some(start) = earliest_url_scheme_start(&text[offset..], scanned) {
         let start = offset + start;
-        let end_quote = if allow_quoted_urls {
-            closing_quote(text[..start].trim_end().chars().next_back())
+        let explicit_ends = if allow_quoted_urls {
+            update_surrounding_quotes(&text[offset..start], &mut surrounding_quotes);
+            text[..start]
+                .trim_end()
+                .chars()
+                .next_back()
+                .map_or(&[][..], quote_endings)
         } else {
-            None
+            &[]
+        };
+        let quote_ends = if explicit_ends.is_empty() {
+            surrounding_quotes.last().copied().unwrap_or(&[])
+        } else {
+            explicit_ends
+        };
+        let matches_quote = |character| quote_ends.contains(&character);
+        let retained_length = |address: &str| {
+            if explicit_ends.is_empty() {
+                address.trim_end_matches(is_trailing_url_punctuation).len()
+            } else {
+                address.len()
+            }
         };
         while boundary < boundaries.len() && boundaries[boundary].0 <= start {
             scanned(UrlScanStep::Boundary, 1);
@@ -77,16 +96,17 @@ fn scan_url_ranges(
             }
             scanned(UrlScanStep::Lexical, 1);
             if let Some((quote_end, quote_boundary)) = attached_quote.filter(|_| {
-                closing_quote(Some(character)).is_some_and(|closing| closing != character)
+                asymmetric_quote_endings(character).is_some()
                     || starts_quoted_url(&text[index..])
                     || starts_single_quoted_label(&text[index..])
             }) {
                 // A new quoted phrase owns its own scan.
                 end = quote_end;
                 boundary = quote_boundary;
+                retained_end = start + retained_length(&text[start..end]);
                 break;
             }
-            let quote_tail = (Some(character) == end_quote)
+            let quote_tail = matches_quote(character)
                 .then(|| quote_prose_tail(&text[index + character.len_utf8()..]));
             let quote_boundary = allow_quoted_urls
                 && (character == '"'
@@ -95,9 +115,10 @@ fn scan_url_ranges(
                             || tail.chars().next().is_none_or(char::is_whitespace)
                             || starts_quoted_url(tail)
                     }));
-            let fullwidth_boundary = is_fullwidth_url_punctuation(character)
-                && !(allow_quoted_urls && character == '」');
-            if character.is_whitespace() || quote_boundary || fullwidth_boundary {
+            if character.is_whitespace()
+                || quote_boundary
+                || is_fullwidth_url_punctuation(character)
+            {
                 end = index;
                 break;
             }
@@ -134,19 +155,19 @@ fn scan_url_ranges(
                 retained_end = index + character.len_utf8();
             }
         }
-        if let Some(quote) = end_quote {
+        if !quote_ends.is_empty() {
             let tail = text[end..].trim_start();
-            if tail.starts_with(quote) && !starts_quoted_url(tail) {
-                retained_end = end;
-            } else if matches!(quote, '\'' | '’') {
+            if tail.starts_with(matches_quote) && !starts_quoted_url(tail) {
+                retained_end = start + retained_length(&text[start..end]);
+            } else if quote_ends.iter().any(|quote| matches!(quote, '\'' | '’')) {
                 // A Markdown or full-width boundary can fall right after the quote.
                 let candidate = text[start..end].trim_end_matches(is_trailing_url_punctuation);
-                if let Some(address) = candidate.strip_suffix(quote) {
-                    retained_end = start + address.len();
+                if let Some(address) = candidate.strip_suffix(matches_quote) {
+                    retained_end = start + retained_length(address);
                 } else if let Some((quote_end, quote_boundary)) = attached_quote {
                     end = quote_end;
                     boundary = quote_boundary;
-                    retained_end = end;
+                    retained_end = start + retained_length(&text[start..end]);
                 }
             }
         }
@@ -163,14 +184,38 @@ fn is_trailing_url_punctuation(character: char) -> bool {
     matches!(character, ',' | '.' | ';' | ':' | '!' | '?')
 }
 
-fn closing_quote(opening: Option<char>) -> Option<char> {
-    match opening? {
-        '"' | '\'' => opening,
-        '“' | '„' => Some('”'),
-        '‘' | '‚' => Some('’'),
-        '«' => Some('»'),
-        '「' => Some('」'),
-        _ => None,
+fn quote_endings(opening: char) -> &'static [char] {
+    match opening {
+        '"' => &['"'],
+        '\'' => &['\''],
+        '“' => &['”'],
+        '„' => &['“', '”'],
+        '‘' => &['’'],
+        '‚' => &['‘', '’'],
+        '«' => &['»'],
+        '「' => &['」'],
+        '『' => &['』'],
+        _ => &[],
+    }
+}
+
+fn asymmetric_quote_endings(opening: char) -> Option<&'static [char]> {
+    let endings = quote_endings(opening);
+    (!endings.is_empty() && !endings.contains(&opening)).then_some(endings)
+}
+
+fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>) {
+    for character in prose.chars() {
+        if matches!(character, '\r' | '\n') {
+            surrounding.clear();
+        } else if surrounding
+            .last()
+            .is_some_and(|ends| ends.contains(&character))
+        {
+            surrounding.pop();
+        } else if let Some(endings) = asymmetric_quote_endings(character) {
+            surrounding.push(endings);
+        }
     }
 }
 
@@ -186,7 +231,9 @@ fn quote_prose_tail(after: &str) -> &str {
 
 fn starts_quoted_url(text: &str) -> bool {
     let mut characters = text.chars();
-    closing_quote(characters.next()).is_some()
+    characters
+        .next()
+        .is_some_and(|first| !quote_endings(first).is_empty())
         && starts_url_scheme(characters.as_str().trim_start().as_bytes())
 }
 

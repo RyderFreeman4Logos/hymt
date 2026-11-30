@@ -385,6 +385,40 @@ mod tests {
             validate_structured_text("message", source, "打开‘https://example.test/a!’。").is_ok()
         );
 
+        let source = r#"She wrote, "Visit https://example.test"."#;
+        for valid in [
+            "彼女は「詳細は https://example.test」と書いた。",
+            "她写道：“请访问 https://example.test”，然后离开。",
+            "Elle a écrit « Voir https://example.test».",
+            "Er schrieb „Siehe https://example.test“ und ging.",
+        ] {
+            assert!(
+                validate_structured_text("message", source, valid).is_ok(),
+                "{valid}"
+            );
+        }
+        assert!(validate_structured_text(
+            "message",
+            r#"She wrote, "Visit https://example.test/o’brien"."#,
+            "她写道：‘请访问 https://example.test/o’brien’然后离开。"
+        )
+        .is_ok());
+
+        let source = r#"Visit "https://example.test/a!"."#;
+        for valid in [
+            "参照「https://example.test/a!」。",
+            "参照『https://example.test/a!』。",
+            "Siehe „https://example.test/a!“.",
+            "Siehe ‚https://example.test/a!‘.",
+            "Zobacz „https://example.test/a!”.",
+        ] {
+            assert!(
+                validate_structured_text("message", source, valid).is_ok(),
+                "{valid}"
+            );
+            assert!(validate_structured_text("message", valid, &valid.replace('!', "")).is_err());
+        }
+
         let source = "Open 'https://example.test/o!' and “https://example.test/o!'布莱恩!”";
         for chinese in [
             "打开'https://example.test/o!'布莱恩!'和'https://example.test/o!'。",
