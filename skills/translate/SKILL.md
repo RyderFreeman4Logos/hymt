@@ -5,7 +5,7 @@ description: "Use when translating text or files through hymt, estimating segmen
 
 # Translate
 
-Use `hymt` when an agent should drive the local Hy-MT2 CLI instead of hand-writing prompts.
+Use `hymt` when an agent should translate through the configured Hy-MT backend.
 
 ## Translate text
 
@@ -131,6 +131,6 @@ Related skills cover command/documentation translation:
 - Timing forecasts freeze before requests and require three cold observations with matching inference identity, prompt/config version and token counting units. They scale with pending model-visible source tokens. Each translation invocation uses one detached config snapshot for planning, requests, and history. Application-cache hits, shared-cache `HIT`/unknown provenance, legacy rows, transport retries, and completeness retries do not calibrate or trigger cold-generation divergence warnings. Explicit shared-cache `MISS`/`BYPASS` responses qualify only on the first transport attempt; ordinary history and recall remain available. Calibrated runs retain `[timing].divergence_threshold` (default `2.0`) warnings.
 - Config lives at `~/.config/hymt/config.toml`; `[language].primary` and `[language].secondary` configure default routing, `[translation].max_source_tokens_per_segment` caps per-segment source size, and `[completeness]` configures transport completion retries and `warn_only`. `[telegram]` configures the optional bot (disabled until `enabled = true`).
 - The tokenizer is cached at `~/.cache/hymt/tokenizer/<profile>/tokenizer.json`.
-- Translation commands use the cached tokenizer with a known profile chat template when present; otherwise they visibly warn and use a conservative `2x` approximate input budget plus `64` framing tokens. Run `hymt tokenizer download` to fetch the tokenizer explicitly. Hy-MT3 7B exact budgeting additionally requires the pinned tokenizer digest and matching llama.cpp metadata for the advertised alias, candidate GGUF basename, supported build `b1-074f1f3`, chat template and EOS.
+- CLI translation and Telegram fetch the pinned Hy-MT3 tokenizer automatically when missing. Use `hymt tokenizer download` to prefetch it or to fetch other profiles explicitly. Exact budgeting requires a known chat template and, for Hy-MT3, the pinned tokenizer digest and matching llama.cpp alias, GGUF basename, build `b1-074f1f3`, template and EOS. The permissive fallback warns and uses a `2x` input estimate with `64` framing tokens.
 - Rendered translation prompts are versioned as `hy-mt2-prompts/v2`. This ID is recorded in inference fingerprints, task history, `--plan` token-budget diagnostics, and any benchmark metadata; increment it whenever model-visible prompt text changes so old cache entries and benchmark runs remain distinguishable.
 - Set `[translation].strict_token_budget = true` to reject approximate planning (including generic/unprofiled endpoints or builds without the tokenizer feature).

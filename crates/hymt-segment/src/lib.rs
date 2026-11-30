@@ -23,13 +23,10 @@ fn estimate_token_count(text: &str) -> usize {
 }
 
 fn tokenizer_cache_dir(profile: ModelProfile) -> Option<PathBuf> {
-    profile.tokenizer().map(|_| {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"))
-            .join(".cache/hymt/tokenizer")
-            .join(profile.id())
-    })
+    profile.tokenizer()?;
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    home.is_absolute()
+        .then(|| home.join(".cache/hymt/tokenizer").join(profile.id()))
 }
 
 /// Cache path for a profile's pinned tokenizer, if it has one.
@@ -61,17 +58,66 @@ pub fn ensure_tokenizer(
         SegmentError::Download("tokenizer cache path has no parent directory".into())
     })?;
     std::fs::create_dir_all(cache_dir)?;
-    let api = hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
-    let downloaded = api
-        .repo(hf_hub::Repo::with_revision(
-            source.repo.to_owned(),
-            hf_hub::RepoType::Model,
-            source.revision.to_owned(),
-        ))
-        .get(TOKENIZER_FILENAME)
-        .map_err(|e| SegmentError::Download(e.to_string()))?;
-    std::fs::copy(&downloaded, &dest)?;
+    let bytes = if profile == ModelProfile::HyMt3_7b {
+        let url = format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            source.repo, source.revision, TOKENIZER_FILENAME
+        );
+        fetch_tokenizer(&url, std::time::Duration::from_secs(30))?
+    } else {
+        let api =
+            hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
+        let downloaded = api
+            .repo(hf_hub::Repo::with_revision(
+                source.repo.to_owned(),
+                hf_hub::RepoType::Model,
+                source.revision.to_owned(),
+            ))
+            .get(TOKENIZER_FILENAME)
+            .map_err(|e| SegmentError::Download(e.to_string()))?;
+        std::fs::read(downloaded)?
+    };
+    publish_tokenizer(&dest, &bytes, profile.tokenizer_sha256())?;
     Ok(dest)
+}
+
+#[cfg(feature = "tokenizer")]
+fn fetch_tokenizer(url: &str, timeout: std::time::Duration) -> Result<Vec<u8>, SegmentError> {
+    use std::io::Read;
+
+    let response = ureq::builder()
+        .timeout(timeout)
+        .build()
+        .get(url)
+        .call()
+        .map_err(|error| SegmentError::Download(error.to_string()))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(32 * 1024 * 1024)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(feature = "tokenizer")]
+fn publish_tokenizer(
+    dest: &std::path::Path,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(), SegmentError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    if expected_sha256.is_some_and(|expected| format!("{:x}", Sha256::digest(bytes)) != expected) {
+        return Err(SegmentError::Download("tokenizer SHA-256 mismatch".into()));
+    }
+    let parent = dest.parent().ok_or_else(|| {
+        SegmentError::Download("tokenizer cache path has no parent directory".into())
+    })?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(dest).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(not(feature = "tokenizer"))]
@@ -88,12 +134,21 @@ pub fn has_tokenizer_support() -> bool {
     cfg!(feature = "tokenizer")
 }
 
-/// Create a segmenter using a cached tokenizer for the selected profile.
+/// Create a segmenter using the selected profile's cached tokenizer.
 ///
-/// Missing tokenizers intentionally retain the existing character-estimate
-/// fallback; `hymt tokenizer download` performs the explicit network fetch.
+/// On a cold Hy-MT3 cache, fetch its pinned tokenizer before planning. When the
+/// fetch is unavailable, the planner can still apply its configured fallback or
+/// require exact budgeting. Other profiles can be downloaded explicitly.
 pub fn create_segmenter(profile: ModelProfile) -> Result<Segmenter, SegmentError> {
-    match tokenizer_path(profile).filter(|path| path.exists()) {
+    let path = tokenizer_path(profile).filter(|path| path.exists());
+    let path = path.or_else(|| {
+        if profile == ModelProfile::HyMt3_7b && has_tokenizer_support() {
+            ensure_tokenizer(profile, false).ok()
+        } else {
+            None
+        }
+    });
+    match path {
         Some(path) => Segmenter::new(Some(path)),
         None => Ok(Segmenter::fallback()),
     }

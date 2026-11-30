@@ -46,6 +46,44 @@ fn tokenizer_cache_is_scoped_to_the_selected_model_profile() {
     assert_eq!(crate::tokenizer_path(ModelProfile::Generic), None);
 }
 
+#[cfg(feature = "tokenizer")]
+#[test]
+fn wrong_tokenizer_digest_cannot_replace_cached_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, b"cached").unwrap();
+    let expected = ModelProfile::HyMt3_7b.tokenizer_sha256();
+
+    assert!(crate::publish_tokenizer(&path, b"unexpected", expected).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"cached");
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn tokenizer_download_times_out_on_stalled_body() {
+    use std::io::{ErrorKind, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tokenizer.json", listener.local_addr().unwrap());
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npartial")
+            .unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+
+    let result = crate::fetch_tokenizer(&url, Duration::from_millis(500));
+    drop(finished);
+    server.join().unwrap();
+    assert!(
+        matches!(result, Err(crate::SegmentError::Io(error)) if error.kind() == ErrorKind::TimedOut)
+    );
+}
+
 #[test]
 fn loads_bpe_tokenizer_json_with_fuse_unk_and_ignore_merges() {
     // Hy-MT2 tokenizer.json uses newer BPE fields that tokenizers <0.20 reject.

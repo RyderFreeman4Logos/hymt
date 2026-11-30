@@ -19,10 +19,9 @@ use crate::templates::PROMPT_SCHEMA_ID;
 pub const DEFAULT_CONFIG: &str = r#"[endpoint]
 url = "http://127.0.0.1:8401/v1"
 api_key = ""
-model = ""
-# Set this explicitly for a tested Hy-MT2 family member. When omitted, hymt
-# uses generic mode and does not assume a tokenizer or sampler profile.
-# profile = "hy_mt2_7b"
+model = "hy-mt3-7b-q6_k-90aa8361"
+# Set the model and profile to match the server when using another deployment.
+profile = "hy_mt3_7b"
 # Select the endpoint-specific sampler adapter. An omitted value is the strict
 # openai_compatible adapter, which sends only common chat-completions fields.
 backend = "llama_cpp"
@@ -30,7 +29,7 @@ backend = "llama_cpp"
 [backend]
 # `total_context` is the server-wide allocation (`llama-server -c`), while
 # `per_request_context` is the guaranteed context for one request slot.
-total_context = 16384
+total_context = 8192
 parallel_slots = 1
 # Set per_request_context explicitly only when the backend guarantees a lower
 # per-slot limit. When omitted, hymt derives total_context / parallel_slots.
@@ -1835,9 +1834,11 @@ mod tests {
         let cfg = HotConfig::from_path(&path).unwrap();
 
         assert_eq!(cfg.endpoint_url(), "http://127.0.0.1:8401/v1");
-        assert_eq!(cfg.total_context(), 16_384);
+        assert_eq!(cfg.model(), "hy-mt3-7b-q6_k-90aa8361");
+        assert_eq!(cfg.model_profile().unwrap(), ModelProfile::HyMt3_7b);
+        assert_eq!(cfg.total_context(), 8_192);
         assert_eq!(cfg.parallel_slots(), 1);
-        assert_eq!(cfg.per_request_context(), 16_384);
+        assert_eq!(cfg.per_request_context(), 8_192);
         assert!(!cfg.uses_legacy_context_window());
         assert_eq!(cfg.concurrency(), 1);
         assert_eq!(cfg.primary_lang(), "zh");
@@ -2008,7 +2009,7 @@ mod tests {
         );
 
         let adjusted = defaults
-            .replace("total_context = 16384", "total_context = 24576")
+            .replace("total_context = 8192", "total_context = 24576")
             .replace("parallel_slots = 1", "parallel_slots = 3");
         fs::write(&path, adjusted).unwrap();
 
