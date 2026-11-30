@@ -222,10 +222,13 @@ fn decode_component(component: &str) -> Result<String> {
 }
 
 fn validate_structured_text(label: &str, source: &str, translation: &str) -> Result<()> {
+    if source == translation {
+        return Ok(());
+    }
+    let source_protected = protected_values(source, |_| false);
     ensure!(
-        source == translation
-            || (protected_values(source) == protected_values(translation)
-                && link_destinations(source) == link_destinations(translation)),
+        source_protected == protected_values(translation, |url| source_protected.contains_key(url))
+            && link_destinations(source) == link_destinations(translation),
         "protected URLs or placeholders changed in {label}"
     );
     Ok(())
@@ -302,11 +305,11 @@ fn field_placeholder_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn protected_values(text: &str) -> BTreeMap<&str, usize> {
+fn protected_values(text: &str, recognizes_url: impl Fn(&str) -> bool) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
     for span in field_placeholder_ranges(text)
         .into_iter()
-        .chain(structured_url_ranges(text))
+        .chain(structured_url_ranges(text, recognizes_url))
     {
         *counts.entry(&text[span]).or_default() += 1;
     }
@@ -354,6 +357,30 @@ mod tests {
         let dropped_second = "请打开‘https://example.test/a!’。";
         assert!(validate_structured_text("message", source, chinese).is_ok());
         assert!(validate_structured_text("message", source, dropped_second).is_err());
+
+        let source = "Open 'https://example.test/a!' beside the 'Help' label.";
+        for chinese in [
+            "打开‘https://example.test/a!’旁的‘帮助’。",
+            "打开'https://example.test/a!'旁的'帮助'。",
+            "打开‘https://example.test/a!’,再试。",
+        ] {
+            assert!(validate_structured_text("message", source, chinese).is_ok());
+            assert!(
+                validate_structured_text("message", source, &chinese.replace('!', "")).is_err()
+            );
+        }
+        let source = "Open 'https://example.test/a!'—then continue.";
+        assert!(
+            validate_structured_text("message", source, "打开‘https://example.test/a!’。").is_ok()
+        );
+
+        let source = "Open 'https://example.test/o!' and “https://example.test/o!'布莱恩!”";
+        for chinese in [
+            "打开'https://example.test/o!'布莱恩!'和'https://example.test/o!'。",
+            "打开'https://example.test/o!'和 'https://example.test/o!'布莱恩!'。",
+        ] {
+            assert!(validate_structured_text("message", source, chinese).is_ok());
+        }
 
         let source = "See *'https://example.test/alerts!'* now.";
         let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
