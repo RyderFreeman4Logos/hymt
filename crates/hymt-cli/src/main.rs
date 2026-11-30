@@ -32,7 +32,7 @@ use hymt_translate::translate::{
     translate_text_stream_with_mode, write_translation_output, StreamEvent, StreamOutputMode,
     TranslationCtx, TranslationOutcome, TranslationPlan,
 };
-use hymt_translate::TomlTranslation;
+use hymt_translate::{ReadableConfigTranslation, TomlTranslation};
 
 // ── Known subcommand names (for smart routing) ────────────────────────────────
 
@@ -224,7 +224,7 @@ enum Cmd {
     /// Translate Markdown documents
     #[command(name = "translate-doc")]
     TranslateDoc(TranslateDocArgs),
-    /// Translate selected string fields in a TOML file
+    /// Translate structured configuration text
     TranslateConfig(TranslateConfigArgs),
     /// Run the Telegram CN↔EN translation bot (long-poll until Ctrl+C)
     Telegram(TelegramArgs),
@@ -411,14 +411,22 @@ struct TranslateDocArgs {
 
 #[derive(Args)]
 struct TranslateConfigArgs {
-    /// Source TOML file
+    /// Source .yaml, .yml, .toml, or .json file
     source: PathBuf,
-    /// Exact JSON Pointer to a string value. Repeat to select more fields.
+    /// Exact JSON Pointer to a TOML string value. Repeat to select more fields.
     #[arg(long, value_name = "POINTER")]
     field: Vec<String>,
-    /// Write the complete TOML here instead of stdout
+    /// Localize string keys and values for reading and serialize in the source format
+    #[arg(long, conflicts_with = "field")]
+    readable: bool,
+    /// Write the complete document here instead of stdout
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
+}
+
+enum ConfigTranslationPlan<'a> {
+    SelectedFields(TomlTranslation<'a>),
+    Readable(ReadableConfigTranslation<'a>),
 }
 
 // ── telegram ──────────────────────────────────────────────────────────────────
@@ -595,8 +603,23 @@ async fn run() -> Result<()> {
         structured_source = tokio::fs::read_to_string(&args.source)
             .await
             .with_context(|| format!("reading {}", args.source.display()))?;
-        let plan = TomlTranslation::new(&structured_source, &args.field)?;
-        if plan.is_empty() {
+        let plan = if args.readable {
+            let extension = args.source.extension().and_then(|ext| ext.to_str());
+            ConfigTranslationPlan::Readable(ReadableConfigTranslation::new(
+                &structured_source,
+                extension.unwrap_or_default(),
+            )?)
+        } else {
+            ConfigTranslationPlan::SelectedFields(TomlTranslation::new(
+                &structured_source,
+                &args.field,
+            )?)
+        };
+        let is_empty = match &plan {
+            ConfigTranslationPlan::SelectedFields(plan) => plan.is_empty(),
+            ConfigTranslationPlan::Readable(plan) => plan.is_empty(),
+        };
+        if is_empty {
             return publish_config_translation(args.output.as_deref(), &structured_source).await;
         }
         Some(plan)
@@ -822,7 +845,7 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Cmd::TranslateConfig(args)) => {
-            let plan = structured_plan.context("missing TOML translation plan")?;
+            let plan = structured_plan.context("missing structured translation plan")?;
             let segmenter = make_segmenter(&config)?;
             let history = HistoryDB::default();
             let client = make_client_with_concurrency(&config, concurrency_override, cache_flags)?;
@@ -833,9 +856,16 @@ async fn run() -> Result<()> {
                 history: &history,
                 cache_enabled: false,
             };
-            let translated = plan
-                .translate(target_lang, &template, &prompt_opts, &ctx)
-                .await?;
+            let translated = match plan {
+                ConfigTranslationPlan::SelectedFields(plan) => {
+                    plan.translate(target_lang, &template, &prompt_opts, &ctx)
+                        .await?
+                }
+                ConfigTranslationPlan::Readable(plan) => {
+                    plan.translate(target_lang, &template, &prompt_opts, &ctx)
+                        .await?
+                }
+            };
             publish_config_translation(args.output.as_deref(), &translated).await
         }
         Some(Cmd::Telegram(args)) => run_telegram(args, &config, cache_flags).await,
@@ -1966,7 +1996,7 @@ async fn publish_config_translation(output: Option<&Path>, text: &str) -> Result
             stdout
                 .write_all(text.as_bytes())
                 .and_then(|()| stdout.flush())
-                .context("writing TOML to stdout")
+                .context("writing structured translation to stdout")
         }
     }
 }

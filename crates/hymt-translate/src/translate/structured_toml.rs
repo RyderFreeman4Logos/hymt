@@ -82,57 +82,16 @@ impl<'a> TomlTranslation<'a> {
         if self.is_empty() {
             return Ok(self.source.to_owned());
         }
-        let client = ctx
-            .client
-            .with_cache_bypass(true)
-            .with_deferred_preflight(true);
-        let uncached = TranslationCtx {
-            client: &client,
-            cache_enabled: false,
-            ..*ctx
-        };
-        let (config, client) = prepare_invocation(&uncached).await?;
-        let invocation = TranslationCtx {
-            config: &config,
-            client: &client,
-            ..uncached
-        };
-        let mut opts = opts.clone();
-        opts.warn_only_completeness = Some(false);
-        let document = effective_document_translation_policy(&opts, invocation.config);
-        let mut translations = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            let plan = plan_translation_input(
-                &field.text,
-                target_lang,
-                invocation.config,
-                invocation.segmenter,
-                template,
-                &opts,
-                PlanningPolicy {
-                    document,
-                    keep_field_placeholder_context: true,
-                },
-            )?;
-            let result = translate_text_planned(
-                &field.text,
-                target_lang,
-                template,
-                &opts,
-                &invocation,
-                plan,
-                false,
-            )
-            .await
-            .with_context(|| format!("translating TOML field {:?}", field.path))?;
-            ensure!(
-                !result.is_completeness_degraded(),
-                "incomplete TOML field {:?}",
-                field.path
-            );
-            validate_field(field, &result.text)?;
-            translations.push(result.text);
-        }
+        let translations = translate_structured_texts(
+            self.fields
+                .iter()
+                .map(|field| (Some(field.path.as_str()), field.text.as_str())),
+            target_lang,
+            template,
+            opts,
+            ctx,
+        )
+        .await?;
         self.render(&translations)
     }
 
@@ -164,6 +123,62 @@ impl<'a> TomlTranslation<'a> {
         }
         Ok(output)
     }
+}
+
+pub(super) async fn translate_structured_texts<'a>(
+    strings: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+) -> Result<Vec<String>> {
+    let client = ctx
+        .client
+        .with_cache_bypass(true)
+        .with_deferred_preflight(true);
+    let uncached = TranslationCtx {
+        client: &client,
+        cache_enabled: false,
+        ..*ctx
+    };
+    let (config, client) = prepare_invocation(&uncached).await?;
+    let invocation = TranslationCtx {
+        config: &config,
+        client: &client,
+        ..uncached
+    };
+    let mut opts = opts.clone();
+    opts.warn_only_completeness = Some(false);
+    let document = effective_document_translation_policy(&opts, invocation.config);
+    let strings = strings.into_iter();
+    let mut translations = Vec::with_capacity(strings.size_hint().0);
+    for (index, (path, text)) in strings.enumerate() {
+        let label = match path {
+            Some(path) => format!("TOML field {path:?}"),
+            None => format!("structured string {}", index + 1),
+        };
+        let plan = plan_translation_input(
+            text,
+            target_lang,
+            invocation.config,
+            invocation.segmenter,
+            template,
+            &opts,
+            PlanningPolicy {
+                document,
+                keep_field_placeholder_context: true,
+            },
+        )
+        .with_context(|| format!("planning {label}"))?;
+        let result =
+            translate_text_planned(text, target_lang, template, &opts, &invocation, plan, false)
+                .await
+                .with_context(|| format!("translating {label}"))?;
+        ensure!(!result.is_completeness_degraded(), "incomplete {label}");
+        validate_structured_text(&label, text, &result.text)?;
+        translations.push(result.text);
+    }
+    Ok(translations)
 }
 
 fn resolve<'a>(mut item: &'a Item, path: &str) -> Result<&'a Value> {
@@ -206,12 +221,12 @@ fn decode_component(component: &str) -> Result<String> {
     Ok(decoded)
 }
 
-fn validate_field(field: &Field, translation: &str) -> Result<()> {
+fn validate_structured_text(label: &str, source: &str, translation: &str) -> Result<()> {
     ensure!(
-        protected_values(&field.text) == protected_values(translation)
-            && link_destinations(&field.text) == link_destinations(translation),
-        "protected URLs or placeholders changed in TOML field {:?}",
-        field.path
+        source == translation
+            || (protected_values(source) == protected_values(translation)
+                && link_destinations(source) == link_destinations(translation)),
+        "protected URLs or placeholders changed in {label}"
     );
     Ok(())
 }
@@ -301,6 +316,10 @@ fn protected_values(text: &str) -> BTreeMap<&str, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_field(field: &Field, translation: &str) -> Result<()> {
+        validate_structured_text(&field.path, &field.text, translation)
+    }
 
     #[test]
     fn structured_toml_preserves_explicit_quoted_url_suffix() {

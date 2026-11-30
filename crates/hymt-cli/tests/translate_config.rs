@@ -367,3 +367,140 @@ async fn translate_config_preserves_punctuation_inside_markdown_destinations() {
         "message = \"Lire les [alertes](https://example.test/alerts!) maintenant !\""
     );
 }
+
+#[tokio::test]
+async fn translate_config_readable_localizes_keys_and_values_in_three_formats() {
+    let mut fixture = Fixture::new(|prompt| {
+        for (source, translated) in [
+            ("Heading", "Titre"),
+            ("Title", "Titre"),
+            ("Enabled", "Actif"),
+            ("Welcome", "Bienvenue"),
+            ("Ready", "Prêt"),
+        ] {
+            if prompt.ends_with(source) {
+                return translated;
+            }
+        }
+        panic!("unexpected readable preview request: {prompt}");
+    })
+    .await;
+    for (filename, source) in [
+        (
+            "input.json",
+            r#"{"Heading":"Welcome","Title":"Ready","Enabled":true}"#,
+        ),
+        (
+            "input.yml",
+            "Heading: Welcome\nTitle: Ready\nEnabled: true\n",
+        ),
+        (
+            "input.toml",
+            "Heading = 'Welcome'\nTitle = 'Ready'\nEnabled = true\n",
+        ),
+    ] {
+        let input = fixture.home.join(filename);
+        std::fs::write(&input, source).unwrap();
+        let output = fixture
+            .run(&["-l", "fr", "translate-config", filename, "--readable"])
+            .await;
+        assert!(
+            output.status.success(),
+            "{filename}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rendered = String::from_utf8(output.stdout).unwrap();
+        for expected in [
+            "Titre",
+            "Titre (Title)",
+            "Actif",
+            "Bienvenue",
+            "Prêt",
+            "true",
+        ] {
+            assert!(rendered.contains(expected), "{filename}: {rendered}");
+        }
+        if filename.ends_with(".json") {
+            assert_eq!(
+                serde_json::from_str::<Value>(&rendered).unwrap(),
+                json!({"Titre": "Bienvenue", "Titre (Title)": "Prêt", "Actif": true})
+            );
+        }
+        assert_eq!(std::fs::read_to_string(input).unwrap(), source);
+    }
+    fixture.stop().await;
+    let requests = fixture.requests.lock().unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| request.headers.starts_with("POST "))
+        .collect();
+    assert_eq!(posts.len(), 15);
+}
+
+#[tokio::test]
+async fn translate_config_readable_rejects_invalid_documents_before_inference() {
+    let mut fixture = Fixture::new(|_| panic!("input must be validated before inference")).await;
+    std::fs::write(fixture.home.join(".config/hymt/config.toml"), "[broken").unwrap();
+    std::fs::write(fixture.home.join("out.json"), "previous contents").unwrap();
+    for (filename, source, expected) in [
+        ("input.yml", "message: [", "invalid YAML"),
+        (
+            "input.yml",
+            "title: Welcome\npayload: !!binary SGVsbG8=\n",
+            "cannot preserve explicit YAML type tag",
+        ),
+        (
+            "input.yml",
+            "title: Welcome\npayload: 1000000000000000000000000000000000000001\n",
+            "YAML integer is out of range",
+        ),
+        ("input.toml", "message = {", "invalid TOML"),
+        (
+            "input.json",
+            r#"{"title":"First","title":"Second"}"#,
+            "invalid JSON",
+        ),
+        ("input.conf", "message: Welcome", "requires a .json"),
+    ] {
+        std::fs::write(fixture.home.join(filename), source).unwrap();
+        let result = fixture
+            .run(&[
+                "translate-config",
+                filename,
+                "--readable",
+                "--output",
+                "out.json",
+            ])
+            .await;
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{filename}: {stderr}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(fixture.home.join("out.json")).unwrap(),
+            "previous contents"
+        );
+    }
+
+    let source = "[null, 42, true]";
+    std::fs::write(fixture.home.join("input.json"), source).unwrap();
+    let result = fixture
+        .run(&["translate-config", "input.json", "--readable"])
+        .await;
+    assert!(result.status.success());
+    assert_eq!(result.stdout, source.as_bytes());
+    let result = fixture
+        .run(&[
+            "translate-config",
+            "input.json",
+            "--readable",
+            "--field",
+            "/0",
+        ])
+        .await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot be used with"));
+
+    fixture.stop().await;
+    assert!(fixture.requests.lock().unwrap().is_empty());
+}

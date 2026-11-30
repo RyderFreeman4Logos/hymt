@@ -1017,6 +1017,8 @@ use completeness_admission::{
 mod paragraph_stream;
 mod retained_original;
 pub use retained_original::RetainedRegion;
+mod structured_readable;
+pub use structured_readable::ReadableConfigTranslation;
 mod structured_toml;
 pub use structured_toml::TomlTranslation;
 mod markdown_ownership;
