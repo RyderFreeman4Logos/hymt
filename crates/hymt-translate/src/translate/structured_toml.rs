@@ -336,6 +336,22 @@ mod tests {
             r#"Visitez "https://example.test/alerts" maintenant !"#
         )
         .is_err());
+
+        let source = "See *guide* at 'https://example.test/o'brien!' now.";
+        let valid = "Lisez *guide* à « https://example.test/o'brien! » maintenant.";
+        let chinese = "请打开‘https://example.test/o'brien!’，然后继续。";
+        let invalid = "Lisez *guide* à « https://example.test/o'brien » maintenant.";
+        assert!(validate_structured_text("message", source, valid).is_ok());
+        assert!(validate_structured_text("message", source, chinese).is_ok());
+        assert!(validate_structured_text("message", source, invalid).is_err());
+
+        let source = "See *'https://example.test/alerts!'* now.";
+        let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
+        assert!(validate_structured_text("message", source, valid).is_ok());
+
+        let source = "Read *‘ https://example.test/alerts! ’* now.";
+        let invalid = "Lire *‘ https://example.test/alerts ’* maintenant.";
+        assert!(validate_structured_text("message", source, invalid).is_err());
     }
 
     #[test]

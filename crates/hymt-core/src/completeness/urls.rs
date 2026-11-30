@@ -75,8 +75,10 @@ fn scan_url_ranges(
                 boundary += 1;
             }
             scanned(UrlScanStep::Lexical, 1);
-            let quote_boundary =
-                allow_quoted_urls && (character == '"' || Some(character) == end_quote);
+            let quote_boundary = allow_quoted_urls
+                && (character == '"'
+                    || (Some(character) == end_quote
+                        && closes_url_quote(&text[index..], character)));
             let fullwidth_boundary = is_fullwidth_url_punctuation(character)
                 && !(allow_quoted_urls && character == '」');
             if character.is_whitespace() || quote_boundary || fullwidth_boundary {
@@ -103,12 +105,20 @@ fn scan_url_ranges(
                 }
             }
             // Trailing punctuation is consumed; later URL bytes can retain it.
-            if !matches!(character, ',' | '.' | ';' | ':' | '!' | '?') {
+            if !is_trailing_url_punctuation(character) {
                 retained_end = index + character.len_utf8();
             }
         }
-        if end_quote.is_some_and(|quote| text[end..].trim_start().starts_with(quote)) {
-            retained_end = end;
+        if let Some(quote) = end_quote {
+            if text[end..].trim_start().starts_with(quote) {
+                retained_end = end;
+            } else if matches!(quote, '\'' | '’') {
+                // A Markdown or full-width boundary can fall right after the quote.
+                let candidate = text[start..end].trim_end_matches(is_trailing_url_punctuation);
+                if let Some(address) = candidate.strip_suffix(quote) {
+                    retained_end = start + address.len();
+                }
+            }
         }
         if retained_end > start {
             urls.push(start..retained_end);
@@ -119,14 +129,39 @@ fn scan_url_ranges(
     urls
 }
 
+fn is_trailing_url_punctuation(character: char) -> bool {
+    matches!(character, ',' | '.' | ';' | ':' | '!' | '?')
+}
+
 fn closing_quote(opening: Option<char>) -> Option<char> {
     match opening? {
-        '"' => Some('"'),
+        '"' | '\'' => opening,
         '“' | '„' => Some('”'),
+        '‘' | '‚' => Some('’'),
         '«' => Some('»'),
         '「' => Some('」'),
         _ => None,
     }
+}
+
+fn closes_url_quote(text: &str, quote: char) -> bool {
+    text.strip_prefix(quote).is_some_and(|after| {
+        // A single quote can also be an apostrophe inside the path.
+        if !matches!(quote, '\'' | '’') {
+            return true;
+        }
+        let tail = after.trim_start_matches(|next| {
+            is_fullwidth_url_punctuation(next)
+                || matches!(
+                    next,
+                    ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>'
+                )
+        });
+        tail.chars().next().is_none_or(char::is_whitespace)
+            || tail
+                .strip_prefix(['\'', '‘'])
+                .is_some_and(|value| value.starts_with("http://") || value.starts_with("https://"))
+    })
 }
 
 fn markdown_boundaries(
@@ -269,6 +304,11 @@ mod tests {
         let source = concat!(
             "On a 10\" screen use \"https://example.test/a!\",\"https://example.test/b?\". ",
             "Then choose « https://example.test/c! » or https://example.test/“one” now. ",
+            "See 'https://example.test/o'.brien!',‘https://example.test/o’brien?’ now. ",
+            "Read https://example.test/o'brien too. ",
+            "请打开‘https://example.test/e!’，然后继续。 ",
+            "See *'https://example.test/f!'* now. ",
+            "Read *‘ https://example.test/g! ’* now. ",
             "Finally visit https://example.test/d!"
         );
         let urls: Vec<_> = structured_url_ranges(source)
@@ -282,6 +322,12 @@ mod tests {
                 "https://example.test/b?",
                 "https://example.test/c!",
                 "https://example.test/“one”",
+                "https://example.test/o'.brien!",
+                "https://example.test/o’brien?",
+                "https://example.test/o'brien",
+                "https://example.test/e!",
+                "https://example.test/f!",
+                "https://example.test/g!",
                 "https://example.test/d",
             ]
         );
