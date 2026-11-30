@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use hymt_bench::{
-    load_corpus, load_decision_gates, run_benchmark, validate_corpus, RunMode, RunOptions,
+    compare_benchmarks, load_corpus, load_decision_gates, run_benchmark,
+    run_service_defaults_benchmark, validate_corpus, RunMode, RunOptions,
 };
 
 fn repo_path(relative: &str) -> PathBuf {
@@ -43,6 +44,7 @@ fn corpus_is_versioned_diverse_and_valid() {
         "mixed-language",
         "multi-segment",
         "adversarial-repetition-truncation",
+        "original-literary",
     ] {
         assert!(
             corpus
@@ -126,4 +128,72 @@ fn decision_gates_are_versioned_and_cover_required_tradeoffs() {
     assert!(gates.truncation.max_rate < 0.1);
     assert!(gates.quantization.q4_vs_q6_max_chrf_drop > 0.0);
     assert!(gates.sampler.max_chrf_spread > 0.0);
+}
+
+#[test]
+fn explicit_generation_comparison_requires_the_exact_corpus_and_full_coverage() {
+    let output = tempfile::tempdir().unwrap();
+    let baseline_dir = output.path().join("baseline");
+    let candidate_dir = output.path().join("candidate");
+    let baseline = mock_options(baseline_dir.clone());
+    let baseline = RunOptions {
+        system_ids: vec!["llama-cpp-q6-k".into()],
+        ..baseline
+    };
+    run_service_defaults_benchmark(&baseline).unwrap();
+    let baseline_report = baseline_dir.join("results.json");
+
+    let candidate = RunOptions {
+        system_ids: vec!["hy-mt3-q6-k".into()],
+        ..mock_options(candidate_dir.clone())
+    };
+    let mut report = run_service_defaults_benchmark(&candidate).unwrap();
+    let candidate_report = candidate_dir.join("results.json");
+    let previous = RunOptions {
+        baseline_path: Some(baseline_report.clone()),
+        ..candidate.clone()
+    };
+    assert!(run_service_defaults_benchmark(&previous)
+        .unwrap_err()
+        .to_string()
+        .contains("baseline is missing metadata"));
+
+    let compare = || {
+        compare_benchmarks(
+            &candidate.corpus_path,
+            &baseline_report,
+            "llama-cpp-q6-k",
+            &candidate_report,
+            "hy-mt3-q6-k",
+        )
+    };
+    let comparison = compare().unwrap();
+    assert_eq!(comparison["chrf_delta"], 0.0);
+    assert_eq!(
+        comparison["candidate"]["identity"]["gguf_source"]["filename"],
+        "Hy-MT3-7B-Q6_K.gguf"
+    );
+    assert_eq!(
+        comparison["candidate"]["summary"]["samples"],
+        load_corpus(&candidate.corpus_path).unwrap().examples.len()
+    );
+
+    let only_record = report.records.pop().unwrap();
+    std::fs::write(&candidate_report, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert!(compare()
+        .unwrap_err()
+        .to_string()
+        .contains("lacks 1 corpus example"));
+
+    report.records.push(only_record.clone());
+    report.records.push(only_record);
+    std::fs::write(&candidate_report, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert!(compare()
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate example"));
+
+    report.metadata.prompt_schema_version = "different prompt".into();
+    std::fs::write(&candidate_report, serde_json::to_vec(&report).unwrap()).unwrap();
+    assert!(compare().unwrap_err().to_string().contains("prompt schema"));
 }

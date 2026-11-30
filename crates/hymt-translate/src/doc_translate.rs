@@ -12,7 +12,8 @@ use hymt_cache::history::HistoryDB;
 use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::language::resolve_target_language;
-use hymt_core::language_spec::{language_spec, normalize_language_code};
+use hymt_core::language_spec::{language_spec, language_spec_for_profile, normalize_language_code};
+use hymt_core::model_profile::ModelProfile;
 use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 
@@ -110,11 +111,15 @@ pub(crate) fn build_doc_translation_targets(
     let resolved = source
         .canonicalize()
         .with_context(|| format!("resolving {}", source.display()))?;
+    let profile = config
+        .map(HotConfig::model_profile)
+        .transpose()?
+        .unwrap_or(ModelProfile::Generic);
 
     if resolved.is_file() {
         validate_markdown(&resolved)?;
         let effective = resolve_file_target_lang(&resolved, target_lang, config, explicit_target);
-        let suffix = target_lang_path_suffix(&effective)?;
+        let suffix = language_spec_for_profile(&effective, profile)?.output_suffix;
         validate_lang_suffix(suffix)?;
         let out = build_output_path(
             &resolved,
@@ -138,7 +143,7 @@ pub(crate) fn build_doc_translation_targets(
     let mut targets = Vec::new();
     for path in files {
         let effective = resolve_file_target_lang(&path, target_lang, config, explicit_target);
-        let suffix = target_lang_path_suffix(&effective)?;
+        let suffix = language_spec_for_profile(&effective, profile)?.output_suffix;
         validate_lang_suffix(suffix)?;
         // Skip files whose stem already ends with the target suffix
         if path

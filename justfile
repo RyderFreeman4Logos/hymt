@@ -79,6 +79,9 @@ release:
 benchmark *args:
     {{_io_prefix}} cargo run -p hymt-bench -- run {{args}}
 
+benchmark-compare *args:
+    {{_io_prefix}} cargo run -p hymt-bench -- compare {{args}}
+
 # ==============================================================================
 # Individual commands
 # ==============================================================================
@@ -176,3 +179,8 @@ doc-translate-sync:
     fi
     git add README.zh-cn.md
     echo "Staged README.zh-cn.md"
+# Stage the Hy-MT3 units without starting or enabling a model service.
+install-hy-mt3-services:
+    install -d "$HOME/.config/systemd/user"
+    install -m 644 services/hy-mt3-{quality,balanced,throughput}.service "$HOME/.config/systemd/user/"
+    systemctl --user daemon-reload

@@ -47,13 +47,41 @@ pub fn load_decision_gates(path: &Path) -> Result<DecisionGates> {
 }
 
 pub fn run_benchmark(options: &RunOptions) -> Result<BenchmarkReport> {
+    run_benchmark_with_samplers(options, false)
+}
+
+/// Restrict the comparison run to the service-owned sampler configuration.
+pub fn run_service_defaults_benchmark(options: &RunOptions) -> Result<BenchmarkReport> {
+    run_benchmark_with_samplers(options, true)
+}
+
+fn run_benchmark_with_samplers(
+    options: &RunOptions,
+    service_defaults_only: bool,
+) -> Result<BenchmarkReport> {
     let corpus = load_corpus(&options.corpus_path)?;
     validate_corpus(&corpus)?;
     validate_benchmark_prompts(&corpus)?;
-    let systems = load_systems(&options.systems_path)?;
+    let mut systems = load_systems(&options.systems_path)?;
     validate_systems(&systems, &corpus)?;
+    if service_defaults_only {
+        for system in &mut systems.systems {
+            system
+                .sampler_variants
+                .retain(|sampler| sampler.id == "service-defaults");
+        }
+    }
     let gates = load_decision_gates(&options.gates_path)?;
-    let selected = select_systems(&systems, &options.system_ids)?;
+    let mut selected = select_systems(&systems, &options.system_ids)?;
+    if options.mode == RunMode::Live && options.system_ids.is_empty() {
+        selected.retain(|system| system.pinned_model.is_none());
+    }
+    if selected
+        .iter()
+        .any(|system| system.sampler_variants.is_empty())
+    {
+        bail!("selected benchmark systems must have at least one requested sampler");
+    }
     if options.mode == RunMode::Live {
         if env::var("HYMT_BENCHMARK_LIVE").as_deref() != Ok("1") {
             bail!("live benchmark execution requires HYMT_BENCHMARK_LIVE=1; use --mock or --dry-run otherwise");
@@ -62,6 +90,15 @@ pub fn run_benchmark(options: &RunOptions) -> Result<BenchmarkReport> {
     }
     let mut metadata =
         reproducibility_metadata(&options.mode, &options.corpus_path, &corpus, &selected)?;
+
+    let baseline = options
+        .baseline_path
+        .as_deref()
+        .map(load_report)
+        .transpose()?;
+    if let Some(baseline) = baseline.as_ref() {
+        validate_baseline_compatibility(baseline, &metadata, &selected)?;
+    }
 
     let records = match options.mode {
         RunMode::DryRun => Vec::new(),
@@ -78,14 +115,6 @@ pub fn run_benchmark(options: &RunOptions) -> Result<BenchmarkReport> {
     };
 
     let summaries = summarize(&records, &corpus);
-    let baseline = options
-        .baseline_path
-        .as_deref()
-        .map(load_baseline)
-        .transpose()?;
-    if let Some(baseline) = baseline.as_ref() {
-        validate_baseline_compatibility(baseline, &metadata, &selected)?;
-    }
     let gates = if options.mode == RunMode::DryRun {
         vec![GateResult {
             name: "configuration-valid".into(),
@@ -213,7 +242,10 @@ async fn live_records(
     systems: &[&SystemDefinition],
     run_id: &str,
 ) -> Result<(Vec<RunRecord>, Vec<SystemMetadata>)> {
-    let client = reqwest::Client::builder().build()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let mut records = Vec::new();
     let mut metadata = Vec::new();
     for system in systems {
@@ -221,7 +253,7 @@ async fn live_records(
             .with_context(|| format!("{} is required for live execution", system.endpoint_env))?;
         let model =
             env_value(&system.model_env).expect("live metadata must be validated before execution");
-        let system_metadata = live_system_metadata(&client, system, &endpoint, &model).await;
+        let system_metadata = live_system_metadata(&client, system, &endpoint, &model).await?;
         for sampler in &system.sampler_variants {
             for example in &corpus.examples {
                 let result =
@@ -279,6 +311,10 @@ async fn execute_request(
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.to_owned()));
     body.insert("stream".into(), Value::Bool(true));
+    body.insert("max_tokens".into(), json!(4096));
+    if system.backend == "llama.cpp" {
+        body.insert("cache_prompt".into(), Value::Bool(false));
+    }
     body.insert(
         "messages".into(),
         json!([{"role":"user", "content": benchmark_prompt(example)}]),
@@ -302,6 +338,7 @@ async fn execute_request(
     let response = client
         .post(endpoint)
         .header("Cache-Control", "no-store")
+        .header("X-Hymt-Cache-Bypass", "1")
         .header("X-HyMT-Benchmark-Run", run_id)
         .json(&body)
         .send()
@@ -309,6 +346,7 @@ async fn execute_request(
     if !response.status().is_success() {
         bail!("backend returned HTTP {}", response.status());
     }
+    require_direct_response(&response)?;
     let streaming = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -318,51 +356,93 @@ async fn execute_request(
         let value: Value = response.json().await?;
         let output = completion_content(&value)
             .ok_or_else(|| anyhow!("backend response did not include completion content"))?;
+        let finish_reason = completion_finish_reason(&value);
+        validate_finish_reason(finish_reason.as_deref())?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         return Ok(LiveResponse {
             timing: timing_for(&output, elapsed, None),
             output,
-            finish_reason: completion_finish_reason(&value),
+            finish_reason,
         });
     }
     let mut stream = response.bytes_stream();
-    let mut pending = String::new();
-    let mut output = String::new();
-    let mut finish_reason = None;
-    let mut first_token_ms = None;
+    let mut completion = StreamCompletion::default();
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        let chunk = String::from_utf8_lossy(&bytes);
-        pending.push_str(&chunk);
-        while let Some(position) = pending.find('\n') {
-            let line = pending.drain(..=position).collect::<String>();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            let value: Value =
-                serde_json::from_str(data).context("parse streamed backend event")?;
-            if let Some(content) = stream_content(&value) {
-                if !content.is_empty() && first_token_ms.is_none() {
-                    first_token_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-                }
-                output.push_str(&content);
-            }
-            if let Some(reason) = completion_finish_reason(&value) {
-                finish_reason = Some(reason);
-            }
-        }
+        completion.push_chunk(&chunk?, start)?;
     }
-    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    Ok(LiveResponse {
-        timing: timing_for(&output, elapsed, first_token_ms),
-        output,
-        finish_reason,
-    })
+    completion.finish(start)
+}
+
+fn require_direct_response(response: &reqwest::Response) -> Result<()> {
+    if response.headers().contains_key("X-Hymt-Cache") {
+        bail!("benchmark needs the direct backend endpoint; received X-Hymt-Cache");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StreamCompletion {
+    pending: Vec<u8>,
+    output: String,
+    finish_reason: Option<String>,
+    first_token_ms: Option<f64>,
+}
+
+impl StreamCompletion {
+    fn push_chunk(&mut self, bytes: &[u8], start: Instant) -> Result<()> {
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            self.pending.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = std::str::from_utf8(&self.pending)?.trim();
+            if let Some(data) = line
+                .strip_prefix("data:")
+                .map(str::trim)
+                .filter(|data| *data != "[DONE]")
+            {
+                let value: Value =
+                    serde_json::from_str(data).context("parse streamed backend event")?;
+                if value.get("error").is_some() {
+                    bail!("backend reported an error in the completion stream");
+                }
+                if let Some(content) = stream_content(&value).filter(|text| !text.is_empty()) {
+                    if self.finish_reason.is_some() {
+                        bail!("backend emitted streamed content after the finish reason");
+                    }
+                    self.first_token_ms
+                        .get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
+                    self.output.push_str(&content);
+                }
+                if let Some(reason) = completion_finish_reason(&value) {
+                    validate_finish_reason(Some(&reason))?;
+                    self.finish_reason = Some(reason);
+                }
+            }
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(self, start: Instant) -> Result<LiveResponse> {
+        if !self.pending.is_empty() {
+            bail!("backend ended with an incomplete stream line");
+        }
+        validate_finish_reason(self.finish_reason.as_deref())?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(LiveResponse {
+            timing: timing_for(&self.output, elapsed, self.first_token_ms),
+            output: self.output,
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+fn validate_finish_reason(reason: Option<&str>) -> Result<()> {
+    if !matches!(reason, Some("stop" | "length")) {
+        bail!("backend did not report a supported finish reason: {reason:?}");
+    }
+    Ok(())
 }
 
 fn validate_benchmark_prompts(corpus: &Corpus) -> Result<()> {
@@ -475,7 +555,7 @@ async fn live_system_metadata(
     system: &SystemDefinition,
     endpoint: &str,
     effective_model: &str,
-) -> SystemMetadata {
+) -> Result<SystemMetadata> {
     let without_completion = endpoint
         .strip_suffix("/chat/completions")
         .unwrap_or(endpoint);
@@ -487,15 +567,54 @@ async fn live_system_metadata(
     let resolved_props = match client
         .get(props_url)
         .header("Cache-Control", "no-store")
+        .header("X-Hymt-Cache-Bypass", "1")
         .send()
         .await
     {
-        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok(),
+        Ok(response) if response.status().is_success() => {
+            require_direct_response(&response)?;
+            response.json::<Value>().await.ok()
+        }
         _ => None,
     };
+    if let Some(pinned) = &system.pinned_model {
+        let props = resolved_props
+            .as_ref()
+            .ok_or_else(|| anyhow!("pinned system {} requires valid /props", system.id))?;
+        let alias = props.get("model_alias").and_then(Value::as_str);
+        let filename = props
+            .get("model_path")
+            .and_then(Value::as_str)
+            .and_then(|path| Path::new(path).file_name());
+        if alias != Some(pinned.alias.as_str())
+            || filename != Some(std::ffi::OsStr::new(&pinned.gguf_source.filename))
+        {
+            bail!(
+                "system {} /props does not match the pinned model alias and filename",
+                system.id
+            );
+        }
+        if !runtime_build_matches(props, &pinned.backend_version) {
+            bail!(
+                "system {} /props build does not match the pinned backend commit",
+                system.id
+            );
+        }
+    }
     let mut metadata = system_metadata(system, true, resolved_props);
     metadata.model = Some(effective_model.to_owned());
-    metadata
+    Ok(metadata)
+}
+
+fn runtime_build_matches(props: &Value, expected_commit: &str) -> bool {
+    props
+        .get("build_info")
+        .and_then(Value::as_str)
+        .is_some_and(|build| {
+            build
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|part| part.len() >= 7 && expected_commit.starts_with(part))
+        })
 }
 
 fn system_metadata(
@@ -512,6 +631,10 @@ fn system_metadata(
         model_revision: env_value(&system.model_revision_env),
         tokenizer_revision: env_value(&system.tokenizer_revision_env),
         gguf_sha256: system.gguf_sha256_env.as_deref().and_then(env_value),
+        gguf_source: system
+            .pinned_model
+            .as_ref()
+            .map(|pin| pin.gguf_source.clone()),
         backend_version: env_value(&system.backend_version_env),
         resolved_props,
     }
@@ -529,15 +652,38 @@ where
     F: Fn(&str) -> Option<String>,
 {
     for system in systems {
-        for (field, environment_variable) in [
-            ("model identity", system.model_env.as_str()),
-            ("model revision", system.model_revision_env.as_str()),
-            ("tokenizer revision", system.tokenizer_revision_env.as_str()),
-            ("backend version", system.backend_version_env.as_str()),
+        let pin = system.pinned_model.as_ref();
+        for (field, environment_variable, expected) in [
+            (
+                "model identity",
+                system.model_env.as_str(),
+                pin.map(|pin| pin.alias.as_str()),
+            ),
+            (
+                "model revision",
+                system.model_revision_env.as_str(),
+                pin.map(|pin| pin.model_revision.as_str()),
+            ),
+            (
+                "tokenizer revision",
+                system.tokenizer_revision_env.as_str(),
+                pin.map(|pin| pin.tokenizer_revision.as_str()),
+            ),
+            (
+                "backend version",
+                system.backend_version_env.as_str(),
+                pin.map(|pin| pin.backend_version.as_str()),
+            ),
         ] {
-            if read_env(environment_variable).is_none() {
-                bail!(
+            let value = read_env(environment_variable).ok_or_else(|| {
+                anyhow!(
                     "{environment_variable} is required for live comparable runs ({field} for system {})",
+                    system.id
+                )
+            })?;
+            if expected.is_some_and(|expected| value != expected) {
+                bail!(
+                    "{environment_variable} does not match the {field} pinned for {}",
                     system.id
                 );
             }
@@ -555,6 +701,14 @@ where
                     system.id
                 );
             }
+            if pin.is_some_and(|pin| !hash.eq_ignore_ascii_case(&pin.gguf_sha256)) {
+                bail!(
+                    "{environment_variable} does not match the GGUF SHA-256 pinned for {}",
+                    system.id
+                );
+            }
+        } else if pin.is_some() {
+            bail!("pinned GGUF system {} requires gguf_sha256_env", system.id);
         }
     }
     Ok(())
@@ -591,7 +745,7 @@ fn reproducibility_metadata(
         prompt_schema_version: corpus.prompt_schema_version.clone(),
         cache: CacheMetadata {
             status: "disabled".into(),
-            method: "no HyMT cache client; Cache-Control: no-store and unique run header".into(),
+            method: "direct backend; Cache-Control: no-store, X-Hymt-Cache-Bypass, unique run header, and llama.cpp cache_prompt=false".into(),
         },
         host: host_metadata(),
         systems: systems
@@ -890,31 +1044,35 @@ fn sampler_gate(summaries: &[MetricSummary], gates: &DecisionGates) -> GateResul
     for summary in summaries {
         grouped.entry(&summary.system_id).or_default().push(summary);
     }
+    grouped.retain(|_, samplers| samplers.len() > 1);
+    if grouped.is_empty() {
+        return GateResult {
+            name: "sampler-compatibility".into(),
+            passed: true,
+            status: "not-evaluated".into(),
+            observed: None,
+            threshold: None,
+            message: "no system has multiple measured sampler variants".into(),
+        };
+    }
     let spread: Vec<_> = grouped
         .values()
         .filter_map(|group| {
             let values: Vec<_> = group.iter().filter_map(|summary| summary.chrf).collect();
+            if values.len() != group.len() {
+                return None;
+            }
             max_value(&values)
                 .zip(min_value(&values))
                 .map(|(max, min)| max - min)
         })
         .collect();
-    let preserve = summaries
-        .iter()
-        .map(|summary| summary.preservation_rate)
-        .collect::<Vec<_>>();
-    let truncation = summaries
-        .iter()
-        .map(|summary| summary.truncation_rate)
-        .collect::<Vec<_>>();
-    let passed = !spread.is_empty()
+    let passed = spread.len() == grouped.len()
         && max_value(&spread).is_some_and(|value| value <= gates.sampler.max_chrf_spread)
-        && preserve
-            .iter()
-            .all(|value| *value >= gates.sampler.min_preservation_rate)
-        && truncation
-            .iter()
-            .all(|value| *value <= gates.sampler.max_truncation_rate);
+        && grouped.values().flatten().all(|summary| {
+            summary.preservation_rate >= gates.sampler.min_preservation_rate
+                && summary.truncation_rate <= gates.sampler.max_truncation_rate
+        });
     gate(
         "sampler-compatibility",
         passed,
@@ -936,15 +1094,14 @@ fn aggregate_system(
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
-fn load_baseline(path: &Path) -> Result<BenchmarkReport> {
+fn load_report(path: &Path) -> Result<BenchmarkReport> {
     serde_json::from_slice(&fs::read(path)?)
-        .with_context(|| format!("parse baseline {}", path.display()))
+        .with_context(|| format!("parse benchmark report {}", path.display()))
 }
 
-fn validate_baseline_compatibility(
+fn validate_comparison_protocol(
     baseline: &BenchmarkReport,
     current: &ReproducibilityMetadata,
-    systems: &[&SystemDefinition],
 ) -> Result<()> {
     if baseline.schema_version != "hymt-benchmark-results/v1" {
         bail!(
@@ -980,7 +1137,15 @@ fn validate_baseline_compatibility(
             );
         }
     }
+    Ok(())
+}
 
+fn validate_baseline_compatibility(
+    baseline: &BenchmarkReport,
+    current: &ReproducibilityMetadata,
+    systems: &[&SystemDefinition],
+) -> Result<()> {
+    validate_comparison_protocol(baseline, current)?;
     for system in systems {
         let current_system = current
             .systems
@@ -1016,6 +1181,10 @@ fn validate_baseline_compatibility(
                 baseline_system.gguf_sha256 == current_system.gguf_sha256,
             ),
             (
+                "GGUF source",
+                baseline_system.gguf_source == current_system.gguf_source,
+            ),
+            (
                 "backend version",
                 baseline_system.backend_version == current_system.backend_version,
             ),
@@ -1026,6 +1195,114 @@ fn validate_baseline_compatibility(
         }
     }
     Ok(())
+}
+
+/// Compare the service defaults of two explicitly selected, different systems.
+pub fn compare_benchmarks(
+    corpus_path: &Path,
+    baseline_path: &Path,
+    baseline_system: &str,
+    candidate_path: &Path,
+    candidate_system: &str,
+) -> Result<Value> {
+    if baseline_system == candidate_system {
+        bail!("select distinct systems for cross-system comparison");
+    }
+    let baseline = load_report(baseline_path)?;
+    let candidate = load_report(candidate_path)?;
+    validate_comparison_protocol(&candidate, &baseline.metadata)?;
+    validate_comparison_protocol(&baseline, &candidate.metadata)?;
+    if !matches!(candidate.metadata.mode.as_str(), "live" | "mock") {
+        bail!("comparison requires completed live or mock runs");
+    }
+
+    let bytes = fs::read(corpus_path)?;
+    let corpus: Corpus = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse comparison corpus {}", corpus_path.display()))?;
+    validate_corpus(&corpus)?;
+    if candidate.metadata.corpus_sha256 != hex::encode(Sha256::digest(bytes))
+        || candidate.metadata.corpus_schema_version != corpus.schema_version
+        || candidate.metadata.prompt_schema_version != corpus.prompt_schema_version
+    {
+        bail!("comparison corpus does not match the saved reports");
+    }
+
+    let baseline_summary = service_defaults_summary(&baseline, baseline_system, &corpus)?;
+    let candidate_summary = service_defaults_summary(&candidate, candidate_system, &corpus)?;
+    let delta = |baseline: Option<f64>, candidate: Option<f64>| {
+        baseline.zip(candidate).map(|(base, new)| new - base)
+    };
+    Ok(json!({
+        "schema_version": "hymt-benchmark-comparison/v1",
+        "mode": candidate.metadata.mode,
+        "corpus_sha256": candidate.metadata.corpus_sha256,
+        "prompt_schema_version": corpus.prompt_schema_version,
+        "baseline": comparison_side(&baseline, baseline_system, &baseline_summary)?,
+        "candidate": comparison_side(&candidate, candidate_system, &candidate_summary)?,
+        "chrf_delta": delta(baseline_summary.chrf, candidate_summary.chrf),
+        "latency_p50_ms_delta": delta(baseline_summary.latency_p50_ms, candidate_summary.latency_p50_ms),
+        "latency_p95_ms_delta": delta(baseline_summary.latency_p95_ms, candidate_summary.latency_p95_ms),
+    }))
+}
+
+fn service_defaults_summary(
+    report: &BenchmarkReport,
+    system_id: &str,
+    corpus: &Corpus,
+) -> Result<MetricSummary> {
+    let mut expected: HashMap<_, _> = corpus
+        .examples
+        .iter()
+        .map(|example| (example.id.as_str(), example))
+        .collect();
+    let mut selected = Vec::with_capacity(expected.len());
+    for record in report
+        .records
+        .iter()
+        .filter(|record| record.system_id == system_id && record.sampler_id == "service-defaults")
+    {
+        let example = expected.remove(record.example_id.as_str()).ok_or_else(|| {
+            anyhow!(
+                "unexpected or duplicate example {} for {system_id}",
+                record.example_id
+            )
+        })?;
+        if record.error.is_some() {
+            bail!("example {} failed for {system_id}", record.example_id);
+        }
+        validate_finish_reason(record.finish_reason.as_deref())?;
+        let mut record = record.clone();
+        record.metrics = score_example(example, &record.output, record.finish_reason.as_deref());
+        selected.push(record);
+    }
+    if !expected.is_empty() {
+        bail!(
+            "service-defaults for {system_id} lacks {} corpus examples",
+            expected.len()
+        );
+    }
+    summarize(&selected, corpus)
+        .pop()
+        .ok_or_else(|| anyhow!("no service-defaults summary for {system_id}"))
+}
+
+fn comparison_side(
+    report: &BenchmarkReport,
+    system_id: &str,
+    summary: &MetricSummary,
+) -> Result<Value> {
+    let identity = report
+        .metadata
+        .systems
+        .iter()
+        .find(|system| system.id == system_id)
+        .ok_or_else(|| anyhow!("report lacks metadata for {system_id}"))?;
+    Ok(json!({
+        "run_id": report.metadata.run_id,
+        "benchmark_commit": report.metadata.benchmark_commit,
+        "identity": identity,
+        "summary": summary,
+    }))
 }
 
 fn write_report(report: &BenchmarkReport, output_dir: &Path) -> Result<()> {
@@ -1040,10 +1317,10 @@ fn write_report(report: &BenchmarkReport, output_dir: &Path) -> Result<()> {
 }
 
 fn markdown_report(report: &BenchmarkReport) -> String {
-    let mut markdown = format!("# HyMT translation benchmark\n\nRun `{}` in **{}** mode. Corpus SHA-256: `{}`.\n\n## Summary\n\n| system | sampler | samples | chrF | preservation | parse | truncation | residue | p50 latency (ms) | p50 first-token latency (ms) | chars/s |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n", report.metadata.run_id, report.metadata.mode, report.metadata.corpus_sha256);
+    let mut markdown = format!("# HyMT translation benchmark\n\nRun `{}` in **{}** mode. Corpus SHA-256: `{}`.\n\n## Summary\n\n| system | sampler | samples | chrF | preservation | parse | truncation | residue | p50 latency (ms) | p95 latency (ms) | p50 first-token latency (ms) | chars/s |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n", report.metadata.run_id, report.metadata.mode, report.metadata.corpus_sha256);
     for summary in &report.summaries {
         markdown.push_str(&format!(
-            "| {} ({}) | {} | {} | {} | {:.3} | {} | {:.3} | {} | {} | {} | {} |\n",
+            "| {} ({}) | {} | {} | {} | {:.3} | {} | {:.3} | {} | {} | {} | {} | {} |\n",
             summary.system_id,
             summary.quantization,
             summary.sampler_id,
@@ -1054,6 +1331,7 @@ fn markdown_report(report: &BenchmarkReport) -> String {
             summary.truncation_rate,
             opt(summary.source_language_residue_rate),
             opt(summary.latency_p50_ms),
+            opt(summary.latency_p95_ms),
             opt(summary.first_token_latency_p50_ms),
             opt(summary.throughput_chars_per_second)
         ));
@@ -1081,6 +1359,12 @@ fn markdown_report(report: &BenchmarkReport) -> String {
     ));
     for system in &report.metadata.systems {
         markdown.push_str(&format!("- {}: backend={}, quantization={}, model_revision={}, tokenizer_revision={}, GGUF SHA-256={}, backend_version={}, props={}\n", system.id, system.backend, system.quantization, system.model_revision.as_deref().unwrap_or("unavailable"), system.tokenizer_revision.as_deref().unwrap_or("unavailable"), system.gguf_sha256.as_deref().unwrap_or("unavailable"), system.backend_version.as_deref().unwrap_or("unavailable"), if system.resolved_props.is_some() { "captured" } else { "unavailable" }));
+        if let Some(gguf) = &system.gguf_source {
+            markdown.push_str(&format!(
+                "  - GGUF: `{}@{}/{}`\n",
+                gguf.repository, gguf.revision, gguf.filename
+            ));
+        }
     }
     markdown
 }
@@ -1092,8 +1376,26 @@ fn opt(value: Option<f64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
     use super::*;
     use hymt_core::templates::{build_prompt, PromptOpts, TemplateType};
+
+    #[test]
+    fn pinned_runtime_requires_the_reported_build_commit() {
+        let expected = "074f1f3f730c1d17f34645d62c1859c74bedbdd8";
+        assert!(runtime_build_matches(
+            &json!({"build_info": "b1-074f1f3"}),
+            expected
+        ));
+        assert!(!runtime_build_matches(
+            &json!({"build_info": "b1-192d8ae"}),
+            expected
+        ));
+        assert!(!runtime_build_matches(&json!({}), expected));
+    }
 
     #[test]
     fn benchmark_prompt_uses_the_production_style_template() {
@@ -1121,6 +1423,97 @@ mod tests {
         .unwrap();
 
         assert_eq!(benchmark_prompt(&example), expected);
+    }
+
+    #[test]
+    fn streamed_completion_preserves_split_utf8_and_requires_finish_reason() {
+        let start = Instant::now();
+        let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"雨\"}}]}\r\n\r\n";
+        let split = delta.find('雨').unwrap() + 1;
+        let mut completion = StreamCompletion::default();
+        completion
+            .push_chunk(&delta.as_bytes()[..split], start)
+            .unwrap();
+        completion
+            .push_chunk(&delta.as_bytes()[split..], start)
+            .unwrap();
+        assert_eq!(completion.output, "雨");
+        completion
+            .push_chunk(
+                b"data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                start,
+            )
+            .unwrap();
+        let response = completion.finish(start).unwrap();
+        assert_eq!(response.finish_reason.as_deref(), Some("length"));
+        assert!(response.timing.first_token_latency_ms.is_some());
+
+        let mut incomplete = StreamCompletion::default();
+        incomplete.push_chunk(delta.as_bytes(), start).unwrap();
+        incomplete.push_chunk(b"data: [DONE]\n\n", start).unwrap();
+        assert!(incomplete.finish(start).is_err());
+    }
+
+    #[tokio::test]
+    async fn live_requests_bypass_proxy_and_reject_proxied_measurements() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (result, (headers, body)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+                let corpus = load_corpus(&repo.join("benchmarks/corpus/v1.json")).unwrap();
+                let systems = load_systems(&repo.join("benchmarks/systems.toml")).unwrap();
+                let system = systems
+                    .systems
+                    .iter()
+                    .find(|system| system.id == "llama-cpp-q6-k")
+                    .unwrap();
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap();
+                execute_request(
+                    &client,
+                    system,
+                    &system.sampler_variants[0],
+                    &corpus.examples[0],
+                    &endpoint,
+                    "test-model",
+                    "test-run",
+                )
+                .await
+            },
+            async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = HashMap::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                    }
+                }
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body).await.unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nX-Hymt-Cache: BYPASS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                (headers, serde_json::from_slice::<Value>(&body).unwrap())
+            },
+            )
+        }).await.unwrap();
+        assert!(matches!(result, Err(error) if error.to_string().contains("direct backend")));
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-hymt-cache-bypass"], "1");
+        assert_eq!(headers["x-hymt-benchmark-run"], "test-run");
+        assert_eq!(body["cache_prompt"], false);
+        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("temperature").is_none());
     }
 
     #[test]
@@ -1156,6 +1549,7 @@ mod tests {
             tokenizer_revision_env: "TOKENIZER_REVISION".into(),
             gguf_sha256_env: Some("GGUF_SHA256".into()),
             backend_version_env: "BACKEND_VERSION".into(),
+            pinned_model: None,
             supports_min_p: true,
             supports_repeat_last_n: true,
             props_path: "/props".into(),

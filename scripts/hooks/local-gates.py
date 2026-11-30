@@ -554,9 +554,12 @@ def _tracked(suffix: bytes, *roots: str) -> list[str]:
 
 
 def _service_verify() -> None:
+    mt3_units = [f"hy-mt3-{mode}.service" for mode in ("quality", "balanced", "throughput")]
+    mt3_executable = "/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server"
     allowed = {
         "hy-mt2-quality.service: Command /home/obj/.local/share/llama-cpp-cuda/llama-server is not executable: No such file or directory",
         "hy-mt2-throughput.service: Command /home/obj/.local/share/llama-cpp-cuda/llama-server is not executable: No such file or directory",
+        *(f"{unit}: Command {mt3_executable} is not executable: No such file or directory" for unit in mt3_units),
     }
     result = subprocess.run(
         [
@@ -564,6 +567,7 @@ def _service_verify() -> None:
             "verify",
             "services/hy-mt2-quality.service",
             "services/hy-mt2-throughput.service",
+            *(f"services/{unit}" for unit in mt3_units),
             "services/hy-mt2-cache.service",
             "services/hymt-telegram.service",
             "services/hymt-telegram-reload.service",
@@ -584,7 +588,7 @@ def _service_verify() -> None:
         raise _GateError(f"unexpected systemd verify result: exit {result.returncode}")
     if lines:
         print(
-            "Only the two established host-specific missing ExecStart diagnostics are allowed."
+            "Only the listed host-specific missing ExecStart diagnostics are allowed."
         )
 
 

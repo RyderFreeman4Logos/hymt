@@ -1,0 +1,23 @@
+[Unit]
+Description=Hy-MT3-7B Translation (balanced, Q5_K_M, 2 slots, q8_0 KV)
+After=network.target hy-mt2-quality.service hy-mt2-throughput.service hy-mt3-quality.service
+Conflicts=hy-mt2-quality.service hy-mt2-throughput.service hy-mt3-quality.service hy-mt3-throughput.service
+ConditionFileIsExecutable=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server
+ConditionPathExists=/ssd/mirror-rootfs/home/obj/models/hy-mt3/5e67887fe9732e6fd47f90101b5631482b3f2c91/Hy-MT3-7B-Q5_K_M.gguf
+
+[Service]
+Type=simple
+ExecStart=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server \
+  -m /ssd/mirror-rootfs/home/obj/models/hy-mt3/5e67887fe9732e6fd47f90101b5631482b3f2c91/Hy-MT3-7B-Q5_K_M.gguf \
+  --alias hy-mt3-7b-q5_k_m-7e484d81 \
+  --jinja -ngl 99 -fit off -fa on \
+  -ctk q8_0 -ctv q8_0 \
+  -c 16384 --parallel 2 --no-kv-unified \
+  --no-context-shift --n-predict 4096 -cb -ub 256 \
+  --temp 0.7 --top-k 20 --top-p 0.6 \
+  --repeat-penalty 1.05 --min-p 0 --repeat-last-n 64 \
+  --host 100.78.159.38 --port 8401
+Restart=on-failure
+RestartSec=5
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=LD_LIBRARY_PATH=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin

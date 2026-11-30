@@ -14,6 +14,8 @@ use hymt_cache::ExecCache;
 use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::language::{resolve_target_language, DocumentTranslationPolicy};
+use hymt_core::language_spec::language_spec_for_profile;
+use hymt_core::model_profile::ModelProfile;
 use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 
@@ -164,10 +166,14 @@ pub(crate) async fn translate_cached(
     prompt_opts: &PromptOpts,
     ctx: &TranslationCtx<'_>,
 ) -> Result<String> {
+    let profile = ctx.config.model_profile()?;
+    language_spec_for_profile(target_lang, profile)?;
+    let use_legacy_cache = profile != ModelProfile::HyMt3_7b;
     let document_policy = document_policy_for_exec_cache(prompt_opts, ctx.config);
     // Deferred CLI preflight can only be bypassed by a complete proof in the
     // core translator. Legacy whole-output rows carry no runtime authority.
-    if ctx.cache_reads_enabled()
+    if use_legacy_cache
+        && ctx.cache_reads_enabled()
         && !ctx.client.has_deferred_preflight()
         && (!ctx.config.strict_backend_preflight()
             || ctx
@@ -190,7 +196,7 @@ pub(crate) async fn translate_cached(
     }
     let translated = outcome.text;
 
-    if ctx.cache_enabled {
+    if use_legacy_cache && ctx.cache_enabled {
         if let Err(e) = cache.store_user(
             command,
             subcommand,
@@ -248,10 +254,7 @@ fn should_translate_stdout(command: &[&str], output: &[u8], config: &HotConfig) 
         Some(t) => t,
         None => return false,
     };
-    if looks_structured(&text) || looks_like_build_progress(&text) {
-        return false;
-    }
-    true
+    !(looks_structured(&text) || looks_like_build_progress(&text))
 }
 
 fn matches_skip_pattern(command: &[&str], patterns: &[String]) -> bool {

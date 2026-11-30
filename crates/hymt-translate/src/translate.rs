@@ -29,7 +29,7 @@ use hymt_core::language::is_cjk_char;
 use hymt_core::language::{
     plan_document_translation, DocumentLanguagePlan, DocumentTranslationPolicy, SectionKind,
 };
-use hymt_core::language_spec::{language_spec_or_none, LanguageFamily};
+use hymt_core::language_spec::{language_spec_for_profile, language_spec_or_none, LanguageFamily};
 use hymt_core::model_profile::ModelProfile;
 use hymt_core::templates::{build_prompt, PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
 use hymt_segment::Segmenter;
@@ -632,11 +632,22 @@ pub fn plan_translation_with_policy(
     document_policy: DocumentTranslationPolicy,
 ) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
+    language_spec_for_profile(target_lang, profile)?;
+    let counting_profile = if profile == ModelProfile::HyMt3_7b
+        && (segmenter.tokenizer_identity() != profile.tokenizer_sha256()
+            || !config
+                .backend_runtime_info()
+                .is_some_and(|runtime| runtime.attests_hy_mt3(&config.model())))
+    {
+        ModelProfile::Generic
+    } else {
+        profile
+    };
     let per_request_context = config.resolved_per_request_context() as usize;
     let max_output = config.resolved_max_output_tokens() as usize;
     let input_capacity = per_request_context.saturating_sub(max_output);
     let overhead_prompt = prompt_for_budget("", target_lang, template, opts, config)?;
-    let overhead = count_final_request(profile, segmenter, &overhead_prompt);
+    let overhead = count_final_request(counting_profile, segmenter, &overhead_prompt);
     reject_approximate_budget_if_strict(overhead.source, config)?;
 
     let base_budget = input_capacity.saturating_sub(overhead.tokens);
@@ -693,7 +704,7 @@ pub fn plan_translation_with_policy(
         prompt_opts: opts,
         config,
         segmenter,
-        profile,
+        profile: counting_profile,
         input_capacity,
     };
     let coherent_sections = coherent_paragraph_sections(&doc_plan, &budget_options, available)?;

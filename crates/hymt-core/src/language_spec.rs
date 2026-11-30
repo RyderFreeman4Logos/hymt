@@ -3,6 +3,7 @@
 //! Codes are looked up case-insensitively after normalizing `_` to `-`.
 
 use crate::error::CoreError;
+use crate::model_profile::ModelProfile;
 
 /// Broad script/language family traits used by target-aware behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +31,22 @@ pub struct LanguageSpec {
     pub output_suffix: &'static str,
 }
 
-/// Every target language accepted by Hy-MT2 prompt construction.
+const HY_MT2_LANGUAGE_COUNT: usize = 38;
+
+macro_rules! added_language {
+    ($code:literal, $alias:literal, $en:literal, $zh:literal) => {
+        LanguageSpec {
+            canonical_code: $code,
+            aliases: &[$alias],
+            english_name: $en,
+            chinese_name: $zh,
+            family: LanguageFamily::Other,
+            output_suffix: $alias,
+        }
+    };
+}
+
+/// All target languages in Tencent's Hy-MT3 model card, including the legacy prefix.
 pub const LANGUAGE_SPECS: &[LanguageSpec] = &[
     LanguageSpec {
         canonical_code: "zh",
@@ -42,7 +58,7 @@ pub const LANGUAGE_SPECS: &[LanguageSpec] = &[
     },
     LanguageSpec {
         canonical_code: "zh-Hant",
-        aliases: &["zh-hant", "zh-tw", "zh-hk", "zh-mo"],
+        aliases: &["zh-hant", "zh-tw", "zh-hk", "zh-mo", "zh-tr"],
         english_name: "Traditional Chinese",
         chinese_name: "繁体中文",
         family: LanguageFamily::Chinese,
@@ -336,6 +352,71 @@ pub const LANGUAGE_SPECS: &[LanguageSpec] = &[
         family: LanguageFamily::Chinese,
         output_suffix: "yue",
     },
+    // Additional Hy-MT3 targets from Tencent’s pinned model card.
+    added_language!("el", "el", "Greek", "希腊语"),
+    added_language!("cy", "cy", "Welsh", "威尔士语"),
+    added_language!("si", "si", "Sinhala", "僧伽罗语"),
+    added_language!("ro", "ro", "Romanian", "罗马尼亚语"),
+    added_language!("ca", "ca", "Catalan", "加泰罗尼亚语"),
+    added_language!("pa", "pa", "Punjabi", "旁遮普语"),
+    added_language!("hu", "hu", "Hungarian", "匈牙利语"),
+    added_language!("gl", "gl", "Galician", "加利西亚语"),
+    added_language!("sd", "sd", "Sindhi", "信德语"),
+    added_language!("bg", "bg", "Bulgarian", "保加利亚语"),
+    added_language!("eu", "eu", "Basque", "巴斯克语"),
+    added_language!("as", "as", "Assamese", "阿萨姆语"),
+    added_language!("sr", "sr", "Serbian", "塞尔维亚语"),
+    added_language!("af", "af", "Afrikaans", "南非荷兰语"),
+    added_language!("or", "or", "Odia", "奥里亚语"),
+    added_language!("hr", "hr", "Croatian", "克罗地亚语"),
+    added_language!("lb", "lb", "Luxembourgish", "卢森堡语"),
+    added_language!("kn", "kn", "Kannada", "卡纳达语"),
+    added_language!("sk", "sk", "Slovak", "斯洛伐克语"),
+    added_language!("mt", "mt", "Maltese", "马耳他语"),
+    added_language!("ml", "ml", "Malayalam", "马拉雅拉姆语"),
+    added_language!("sl", "sl", "Slovenian", "斯洛文尼亚语"),
+    added_language!("eo", "eo", "Esperanto", "世界语"),
+    added_language!("sa", "sa", "Sanskrit", "梵语"),
+    added_language!("sq", "sq", "Albanian", "阿尔巴尼亚语"),
+    added_language!("yi", "yi", "Yiddish", "意第绪语"),
+    added_language!("lo", "lo", "Lao", "老挝语"),
+    added_language!("mk", "mk", "Macedonian", "马其顿语"),
+    added_language!("hy", "hy", "Armenian", "亚美尼亚语"),
+    added_language!("jv", "jv", "Javanese", "爪哇语"),
+    added_language!("be", "be", "Belarusian", "白俄罗斯语"),
+    added_language!("ka", "ka", "Georgian", "格鲁吉亚语"),
+    added_language!("su", "su", "Sundanese", "巽他语"),
+    added_language!("lt", "lt", "Lithuanian", "立陶宛语"),
+    added_language!("az", "az", "Azerbaijani", "阿塞拜疆语"),
+    added_language!("ceb", "ceb", "Cebuano", "宿务语"),
+    added_language!("lv", "lv", "Latvian", "拉脱维亚语"),
+    added_language!("uz", "uz", "Uzbek", "乌兹别克语"),
+    added_language!("war", "war", "Waray", "瓦瑞语"),
+    added_language!("et", "et", "Estonian", "爱沙尼亚语"),
+    added_language!("ky", "ky", "Kyrgyz", "吉尔吉斯语"),
+    added_language!("sw", "sw", "Swahili", "斯瓦希里语"),
+    added_language!("fi", "fi", "Finnish", "芬兰语"),
+    added_language!("tk", "tk", "Turkmen", "土库曼语"),
+    added_language!("am", "am", "Amharic", "阿姆哈拉语"),
+    added_language!("sv", "sv", "Swedish", "瑞典语"),
+    added_language!("tg", "tg", "Tajik", "塔吉克语"),
+    added_language!("so", "so", "Somali", "索马里语"),
+    added_language!("da", "da", "Danish", "丹麦语"),
+    added_language!("tt", "tt", "Tatar", "鞑靼语"),
+    added_language!("mg", "mg", "Malagasy", "马达加斯加语"),
+    added_language!("nb", "nb", "Norwegian", "挪威语"),
+    added_language!("ba", "ba", "Bashkir", "巴什基尔语"),
+    added_language!("ht", "ht", "Haitian Creole", "海地克里奥尔语"),
+    added_language!("nn", "nn", "Norwegian Nynorsk", "新挪威语"),
+    added_language!("ku", "ku", "Kurdish", "库尔德语"),
+    added_language!("kk-Cyrl", "kk-cyrl", "Cyrillic Kazakh", "西里尔哈萨克语"),
+    added_language!("is", "is", "Icelandic", "冰岛语"),
+    added_language!("ckb", "ckb", "Central Kurdish", "中库尔德语"),
+    added_language!("mn-Cyrl", "mn-cyrl", "Cyrillic Mongolian", "西里尔蒙古语"),
+    added_language!("ga", "ga", "Irish", "爱尔兰语"),
+    added_language!("ps", "ps", "Pashto", "普什图语"),
+    added_language!("gd", "gd", "Scottish Gaelic", "苏格兰盖尔语"),
+    added_language!("ne", "ne", "Nepali", "尼泊尔语"),
 ];
 
 /// Look up a supported target without constructing a validation error.
@@ -354,6 +435,26 @@ pub fn language_spec(code: &str) -> Result<&'static LanguageSpec, CoreError> {
     })
 }
 
+/// Resolve a target and enforce the selected profile's advertised language range.
+pub fn language_spec_for_profile(
+    code: &str,
+    profile: ModelProfile,
+) -> Result<&'static LanguageSpec, CoreError> {
+    if profile == ModelProfile::HyMt3_7b {
+        return language_spec(code);
+    }
+
+    let normalized = normalize_alias(code);
+    let supported = &LANGUAGE_SPECS[..HY_MT2_LANGUAGE_COUNT];
+    supported
+        .iter()
+        .find(|spec| spec.aliases.contains(&normalized.as_str()))
+        .ok_or_else(|| CoreError::UnsupportedLanguage {
+            code: code.trim().to_owned(),
+            supported: format_language_codes(supported),
+        })
+}
+
 /// Normalize a supported language code to its canonical BCP-47 spelling.
 pub fn normalize_language_code(code: &str) -> Result<&'static str, CoreError> {
     Ok(language_spec(code)?.canonical_code)
@@ -361,7 +462,11 @@ pub fn normalize_language_code(code: &str) -> Result<&'static str, CoreError> {
 
 /// Render the canonical target-code list for diagnostics and documentation.
 pub fn supported_language_codes() -> String {
-    LANGUAGE_SPECS
+    format_language_codes(LANGUAGE_SPECS)
+}
+
+fn format_language_codes(specs: &[LanguageSpec]) -> String {
+    specs
         .iter()
         .map(|spec| spec.canonical_code)
         .collect::<Vec<_>>()
@@ -375,6 +480,24 @@ fn normalize_alias(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hy_mt3_targets_do_not_change_hy_mt2_support_or_chinese_aliases() {
+        assert_eq!(LANGUAGE_SPECS.len(), 102);
+        for (index, spec) in LANGUAGE_SPECS.iter().enumerate() {
+            assert_eq!(
+                language_spec_for_profile(spec.canonical_code, ModelProfile::HyMt3_7b).unwrap(),
+                spec
+            );
+            assert_eq!(
+                language_spec_for_profile(spec.canonical_code, ModelProfile::HyMt2_7b).is_ok(),
+                index < 38
+            );
+        }
+        assert_eq!(normalize_language_code("zh-TR").unwrap(), "zh-Hant");
+        assert_eq!(normalize_language_code("kk_cyrl").unwrap(), "kk-Cyrl");
+        assert_eq!(language_spec("zh-TW").unwrap().output_suffix, "zh-hant");
+    }
 
     #[test]
     fn aliases_normalize_to_canonical_bcp47_codes() {

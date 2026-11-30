@@ -142,6 +142,7 @@ Set `[endpoint].profile` explicitly for a Hy-MT2 endpoint. The recognized values
 |---|---|
 | `hy_mt2_1_8b` | Tested Hy-MT2 1.8B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `hy_mt2_7b` | Tested Hy-MT2 7B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
+| `hy_mt3_7b` | Hy-MT3 7B candidate profile with a pinned tokenizer and verified chat framing. |
 | `hy_mt2_30b_a3b` | Tested Hy-MT2 30B-A3B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `generic` (or omitted) | Unprofiled mode: no tested Hy-MT2 tokenizer or sampling guidance. |
 
@@ -192,7 +193,7 @@ All prompt construction, validation, detection, output filenames, CLI estimates,
 
 `zh`, `zh-Hant`, `en`, `fr`, `pt`, `es`, `ja`, `tr`, `ru`, `ar`, `ko`, `th`, `it`, `de`, `vi`, `ms`, `id`, `tl`, `hi`, `pl`, `cs`, `nl`, `km`, `my`, `fa`, `gu`, `ur`, `te`, `mr`, `he`, `bn`, `ta`, `uk`, `bo`, `kk`, `mn`, `ug`, and `yue`.
 
-Codes are case-insensitive and normalize `_` to `-`: `zh-CN`/`zh_CN` resolve to `zh`, while `zh-TW`/`zh_Hant` resolve to `zh-Hant`. `zh`, `zh-Hant`, and `yue` share Chinese-family CJK handling; the Hy-MT2 profiles use this same registry for every supported target.
+Codes are case-insensitive and normalize `_` to `-`: `zh-CN`/`zh_CN` resolve to `zh`, while `zh-TW`/`zh_Hant` resolve to `zh-Hant`. `zh`, `zh-Hant`, and `yue` share Chinese-family CJK handling; Hy-MT2 and Generic accept the original 38 targets. Hy-MT3 7B adds the 64 languages in Tencent’s model card. The upstream spelling `zh-TR` resolves to the internal `zh-Hant` code and `zh-hant` filename suffix.
 
 ### Keep streaming friendly
 
@@ -365,6 +366,52 @@ After an interactive translation, `hymt` compares actual runtime with historical
 
 That makes it easier to track regressions in server settings, concurrency, or prompt behavior.
 
+## Hy-MT3 7B deployment candidates
+
+These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. Start with Q6_K and measure peak memory and translation fidelity on the target GPU before selecting a production mode.
+
+| Unit | GGUF | KV cache | Total context | Slots | Per slot |
+|---|---|---|---:|---:|---:|
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 8,192 | 1 | 8,192 |
+| `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
+| `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
+
+The units pin [llama.cpp v1.1.0](https://github.com/ggml-org/llama.cpp/tree/074f1f3f730c1d17f34645d62c1859c74bedbdd8). Build CUDA for the target driver and GPU, and provision the versioned executable and libraries at the paths in the units. Verify `llama-server --version` and `--help` against that build. The 8 GiB capacity depends on actual CUDA buffers and other GPU users. Sample NVML and inspect server logs for full GPU offload, per-slot context, cancellation recovery and OOM under concurrent near-limit workloads.
+
+Download from [Xylolabs revision `5e67887f`](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/tree/5e67887fe9732e6fd47f90101b5631482b3f2c91). Verify the entire file with `sha256sum` before placing it at the pinned model path in its unit.
+
+| Filename | SHA-256 |
+|---|---|
+| `Hy-MT3-7B-Q6_K.gguf` | `90aa836140f0bacf326f6d6f2ff768ea1fac395330f43dff7f2f20083c87d530` |
+| `Hy-MT3-7B-Q5_K_M.gguf` | `7e484d81df7837bc8b3a5f8422b300b94b11d28d0d6820253390a2f4adbe7449` |
+| `Hy-MT3-7B-Q4_K_M.gguf` | `67d31e8e4de2eb89a30af8515ee38be4ddf3b9db56d12f809bd85e1637ee68b8` |
+
+`just install-hy-mt3-services` stages the unit files and reloads systemd. All model services share the Tailnet-only port 8401 and conflict with one another, including the Hy-MT2 units below. Use a maintenance window to stop the current model service and start exactly one candidate. Use direct port 8401 for uncached measurements. The existing shared cache can continue forwarding to port 8401 from 8402 after qualification. Where a cached-entry socket owns 8401, configure the candidate’s local systemd drop-in to bind the existing backend origin, such as `127.0.0.1:8403`. Run uncached measurements against that origin.
+
+For the quality candidate, configure:
+
+```toml
+[endpoint]
+url = "http://100.78.159.38:8402/v1"
+profile = "hy_mt3_7b"
+model = "hy-mt3-7b-q6_k-90aa8361"
+backend = "llama_cpp"
+
+[backend]
+total_context = 8192
+parallel_slots = 1
+
+[translation]
+concurrency = 1
+max_output_tokens = 4096
+```
+
+Use the alias, total context, slots and concurrency from the chosen unit for either alternative. The service owns the sampler defaults unless `[inference.override]` is present. The profile caps requests at 8,192 context and 4,096 output tokens. Run `hymt tokenizer download` for [Tencent revision `769b1a2c`](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae). Exact budgeting requires the pinned tokenizer bytes and matching llama.cpp chat template and EOS metadata. Other compatible adapters can use conservative budgeting. `strict_token_budget = true` rejects a plan when exact evidence is missing.
+
+Keep the scoped alias and versioned model path tied to the verified file. They identify the expected artifact, and the server's metadata cannot detect a same-path, same-alias byte replacement. Rotate the service identity or explicitly invalidate the relevant caches before any such replacement. The legacy exec whole-output cache is bypassed for Hy-MT3 because those rows have no model identity.
+
+For rollback, keep the prior config and weights, stop the candidate, restart the original Hy-MT2 unit and restore the prior config. Restart long-lived clients such as the Telegram process when changing the startup-pinned profile. Use the [benchmark harness](benchmarks/README.md) to retain raw validation and comparison evidence.
+
 ## Remote Hy-MT2 over Tailscale
 
 This repo includes two mutually exclusive sample systemd user services under [`services/`](services). `-c` is the service-wide context pool; `--parallel` divides it across concurrent requests:
@@ -414,7 +461,7 @@ After committing, run the complete local acceptance gate once on the clean HEAD:
 just pre-push-gate head
 ```
 
-The fast commit hook checks formatting and locked workspace Clippy. The full gate adds locked workspace tests/checks, the inference cache's Python contract tests, the CLI check and tests without Telegram, every tracked shell script's syntax and ShellCheck checks, all three systemd units' static validation, and every tracked TOML file's parsing. All diagnostics remain visible; only a missing canonical persistent executable for either known model service unit is allowed on unprovisioned hosts.
+The fast commit hook checks formatting and locked workspace Clippy. The full gate adds locked workspace tests/checks, the inference cache's Python contract tests, the CLI check and tests without Telegram, every tracked shell script's syntax and ShellCheck checks, the systemd units' static validation, and every tracked TOML file's parsing. All diagnostics remain visible; only a missing canonical persistent executable for a listed model service unit is allowed on unprovisioned hosts.
 
 Then obtain an independent whole `main...HEAD` native review with PASS and zero actionable findings. Set `HYMT_LOCAL_GATE_RECEIPT` to the gate's printed private receipt path and `HYMT_NATIVE_REVIEW_RECEIPT` to the independent review receipt described in [native review receipt format](#native-review-receipt-format). Lefthook validates their exact HEAD/tree, range, and log/report contents against the actual outgoing feature-branch update; pushing does not rerun unchanged checks. Source changes require fresh receipts. Artifacts use the private SSD task root `/mnt/ssd/mirror-rootfs/home/obj/tmp/hymt-stop-ai-20261012`; there is no hosted GitHub Actions workflow.
 
