@@ -103,7 +103,7 @@ fn scan_url_ranges(
                 true
             } else if character == '\''
                 && path_quotes.last().is_some_and(|ends| *ends == ['\''])
-                && text[index + 1..].starts_with('\'')
+                && is_query_quote_escape(&text[index + 1..], matches_quote('\''))
             {
                 // A doubled quote is literal data inside a quoted query value.
                 pending_query_escape = true;
@@ -128,9 +128,7 @@ fn scan_url_ranges(
             let quote_boundary = allow_quoted_urls
                 && (character == '"'
                     || quote_tail.is_some_and(|tail| {
-                        !matches!(character, '\'' | '’')
-                            || tail.chars().next().is_none_or(char::is_whitespace)
-                            || starts_quoted_url(tail)
+                        !matches!(character, '\'' | '’') || closes_prose_quote(tail)
                     }));
             if character.is_whitespace()
                 || quote_boundary
@@ -153,11 +151,7 @@ fn scan_url_ranges(
                 }
                 in_query = character == '?' || (in_query && character != '#');
             }
-            if quote_tail.is_some_and(|tail| {
-                tail.starts_with(|next| {
-                    matches!(next, '–' | '—') || crate::language::is_cjk_char(next)
-                })
-            }) {
+            if quote_tail.is_some_and(starts_unspaced_prose) {
                 // A single quote before unspaced prose is ambiguous until the
                 // end of the candidate. Earlier matches might be path bytes.
                 attached_quote = Some((index, boundary));
@@ -283,6 +277,31 @@ fn quote_prose_tail(after: &str) -> &str {
                 ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>'
             )
     })
+}
+
+fn closes_prose_quote(tail: &str) -> bool {
+    tail.chars().next().is_none_or(char::is_whitespace) || starts_quoted_url(tail)
+}
+
+fn starts_unspaced_prose(tail: &str) -> bool {
+    tail.starts_with(|next| matches!(next, '–' | '—') || crate::language::is_cjk_char(next))
+}
+
+fn is_query_quote_escape(after_quote: &str, has_straight_quote_frame: bool) -> bool {
+    let Some(following) = after_quote.strip_prefix('\'') else {
+        return false;
+    };
+    if !has_straight_quote_frame {
+        return true;
+    }
+    let tail = quote_prose_tail(following);
+    // At the end of a quoted URL, the two quotes can close separate frames.
+    !closes_prose_quote(tail)
+        && (!starts_unspaced_prose(tail)
+            || tail
+                .chars()
+                .take_while(|next| !next.is_whitespace() && !is_fullwidth_url_punctuation(*next))
+                .any(|next| next == '\''))
 }
 
 fn starts_quoted_url(text: &str) -> bool {

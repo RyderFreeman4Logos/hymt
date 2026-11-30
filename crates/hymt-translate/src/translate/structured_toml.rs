@@ -480,6 +480,24 @@ mod tests {
             validate_structured_text("message", &source, source.trim_end_matches('\'')).is_err()
         );
 
+        for value in ["'Red'", "'O''Reilly'", "''"] {
+            let english = format!("Open 'https://example.test/items?name={value}' now.");
+            let french = format!("Ouvrez «https://example.test/items?name={value}» maintenant.");
+            let chinese = format!("打开'https://example.test/items?name={value}'即可。\n");
+            for valid in [&english, &chinese] {
+                assert!(
+                    validate_structured_text("message", valid, &french).is_ok(),
+                    "{valid}"
+                );
+                assert!(
+                    validate_structured_text("message", &french, valid).is_ok(),
+                    "{valid}"
+                );
+                let truncated = french.replace("'»", "»");
+                assert!(validate_structured_text("message", valid, &truncated).is_err());
+            }
+        }
+
         let source = "See *'https://example.test/alerts!'* now.";
         let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
         assert!(validate_structured_text("message", source, valid).is_ok());
