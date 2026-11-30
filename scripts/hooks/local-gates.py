@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -556,6 +557,32 @@ def _tracked(suffix: bytes, *roots: str) -> list[str]:
 def _service_verify() -> None:
     mt3_units = [f"hy-mt3-{mode}.service" for mode in ("quality", "balanced", "throughput")]
     mt3_executable = "/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server"
+    for unit in mt3_units:
+        physical_lines = Path("services", unit).read_text(encoding="utf-8").splitlines(keepends=True)
+        source = "".join(
+            line for line in physical_lines if not line.lstrip().startswith(("#", ";"))
+        ).replace("\\\n", " ")
+        command = ""
+        in_service = False
+        for line in source.splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                in_service = line == "[Service]"
+            elif in_service:
+                directive, _, value = line.partition("=")
+                if directive.rstrip() == "ExecStart":
+                    command = value
+        # The pinned backend needs the upstream secondary generation stop as EOT.
+        args = shlex.split(command)
+        overrides = [
+            entry
+            for option, value in zip(args, args[1:], strict=False)
+            if option == "--override-kv"
+            for entry in value.split(",")
+            if entry.startswith("tokenizer.ggml.eot_token_id=")
+        ]
+        if overrides != ["tokenizer.ggml.eot_token_id=int:127967"]:
+            raise _GateError(f"{unit}: ExecStart must set EOT to token 127967 exactly once")
     allowed = {
         "hy-mt2-quality.service: Command /home/obj/.local/share/llama-cpp-cuda/llama-server is not executable: No such file or directory",
         "hy-mt2-throughput.service: Command /home/obj/.local/share/llama-cpp-cuda/llama-server is not executable: No such file or directory",

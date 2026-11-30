@@ -383,6 +383,8 @@ hymt telegram --regenerate-claim-password
 
 用 `hymt tokenizer download` 下载固定版本的分词器。精确预算要求分词器文件、服务聊天模板和 EOS 元数据匹配。目标语言从 Hy-MT2 的 38 种扩到 102 种，旧配置保留原语言范围。上游的 `zh-TR`、已有的 `zh-TW` 都映射到内部 `zh-Hant`，文件后缀仍为 `zh-hant`。
 
+腾讯的生成配置将 `<|eos|>`（127960）和 `<|extra_5|>`（127967）都列为停止标记。候选服务通过 `--override-kv tokenizer.ggml.eot_token_id=int:127967` 在加载时让 llama.cpp 识别两者。验收时分别强制生成这两个标记，确认都在生成一个 token 后停止。GGUF 文件继续使用发布时的校验和。[固定版本的生成配置](https://huggingface.co/tencent/Hy-MT3-7B/blob/769b1a2c00af445807aa1b623a43f21549b9feae/generation_config.json)
+
 显存容量应以满 GPU 卸载、近上限并发、取消恢复及运行日志实测。量化别名必须与校验过的权重匹配。在同路径和同别名下替换权重时，应更换服务身份或显式清理相关缓存。保留旧配置和旧权重以便回退。回退时停候选、启动原 Hy-MT2 单元、恢复配置，并重启固定了旧模型配置的常驻客户端。原始验证结果可通过 [基准工具](benchmarks/README.md)留存。
 
 ## 通过Tailscale远程连接Hy-MT2

@@ -10,6 +10,7 @@ Type=simple
 ExecStart=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server \
   -m /ssd/mirror-rootfs/home/obj/models/hy-mt3/5e67887fe9732e6fd47f90101b5631482b3f2c91/Hy-MT3-7B-Q6_K.gguf \
   --alias hy-mt3-7b-q6_k-90aa8361 \
+  --override-kv tokenizer.ggml.eot_token_id=int:127967 \
   --jinja -ngl 99 -fit off -fa on \
   -ctk q8_0 -ctv q8_0 \
   -c 8192 --parallel 1 --no-kv-unified \

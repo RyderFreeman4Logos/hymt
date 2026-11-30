@@ -1401,6 +1401,24 @@ async fn local_gates_service_executable_and_library_paths_are_coherent() {
         output.stdout.len(),
         output.stderr.len()
     );
+
+    let unit = services.join("hy-mt3-quality.service");
+    let source = std::fs::read_to_string(&unit).unwrap();
+    let eot = "--override-kv tokenizer.ggml.eot_token_id=int:127967";
+    assert!(source.contains(eot));
+    for replacement in [
+        format!("# {eot}"),
+        format!("; {eot}"),
+        format!(
+            "{eot} --override-kv general.alignment=int:32,tokenizer.ggml.eot_token_id=int:127960"
+        ),
+    ] {
+        std::fs::write(&unit, source.replacen(eot, &replacement, 1)).unwrap();
+        rejected(
+            &fixture.helper("service-verify").await,
+            "hy-mt3-quality.service: ExecStart must set EOT to token 127967 exactly once",
+        );
+    }
 }
 
 #[tokio::test]
