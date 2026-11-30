@@ -117,7 +117,7 @@ fn scan_url_ranges(
                     }));
             if character.is_whitespace()
                 || quote_boundary
-                || is_fullwidth_url_punctuation(character)
+                || (explicit_ends.is_empty() && is_fullwidth_url_punctuation(character))
             {
                 end = index;
                 break;
@@ -208,11 +208,16 @@ fn update_surrounding_quotes(prose: &str, surrounding: &mut Vec<&'static [char]>
     let is_word_letter =
         |character: char| character.is_alphanumeric() && !crate::language::is_cjk_char(character);
     let mut previous = None;
-    let mut characters = prose.chars().peekable();
-    while let Some(character) = characters.next() {
+    let mut characters = prose.char_indices().peekable();
+    while let Some((_, character)) = characters.next() {
         let is_apostrophe = matches!(character, '\'' | '’')
             && previous.is_some_and(is_word_letter)
-            && characters.peek().copied().is_some_and(is_word_letter);
+            && characters.peek().is_some_and(|&(index, next)| {
+                is_word_letter(next)
+                    || (matches!(previous, Some('s' | 'S'))
+                        && next.is_whitespace()
+                        && prose[index..].trim_start().starts_with(is_word_letter))
+            });
         previous = Some(character);
         if is_apostrophe {
             continue;

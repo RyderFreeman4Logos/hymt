@@ -406,6 +406,10 @@ mod tests {
             "她写道：‘请访问 https://example.test/o’brien’然后离开。"
         )
         .is_ok());
+        let double_quoted = "See “Students’ guide at https://example.test”";
+        let single_quoted = "See ‘Students’ guide at https://example.test’";
+        assert!(validate_structured_text("message", double_quoted, single_quoted).is_ok());
+        assert!(validate_structured_text("message", single_quoted, double_quoted).is_ok());
 
         let source = r#"Visit "https://example.test/a!"."#;
         for valid in [
@@ -432,6 +436,13 @@ mod tests {
                 "{chinese}"
             );
         }
+        let source = r#"See "https://example.test/「東京」/guide" now."#;
+        let french = "Voir «https://example.test/「東京」/guide».";
+        assert!(validate_structured_text("message", source, french).is_ok());
+        assert!(
+            validate_structured_text("message", source, &french.replace("/guide", "/wrong"))
+                .is_err()
+        );
 
         let source = "See *'https://example.test/alerts!'* now.";
         let valid = "Lisez *« https://example.test/alerts! »* maintenant.";
