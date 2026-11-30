@@ -15,6 +15,13 @@ pub fn preserved_url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     preserved_url_ranges_with_scan(text, |_, _| {})
 }
 
+/// URL ranges in a structured string, including path punctuation inside an
+/// explicit pair of quotes. Bare prose keeps the normal punctuation rules.
+pub fn structured_url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let boundaries = markdown_boundaries(text, &mut |_, _| {});
+    scan_url_ranges(text, &boundaries, true, &mut |_, _| {}, |_| {})
+}
+
 #[derive(Clone, Copy)]
 enum UrlScanStep {
     Scheme,
@@ -28,12 +35,13 @@ fn preserved_url_ranges_with_scan(
     mut scanned: impl FnMut(UrlScanStep, usize),
 ) -> Vec<std::ops::Range<usize>> {
     let boundaries = markdown_boundaries(text, &mut scanned);
-    scan_url_ranges(text, &boundaries, &mut scanned, |_| {})
+    scan_url_ranges(text, &boundaries, false, &mut scanned, |_| {})
 }
 
 fn scan_url_ranges(
     text: &str,
     boundaries: &[(usize, Option<usize>)],
+    allow_quoted_urls: bool,
     scanned: &mut impl FnMut(UrlScanStep, usize),
     mut candidate_end: impl FnMut(usize),
 ) -> Vec<std::ops::Range<usize>> {
@@ -42,6 +50,11 @@ fn scan_url_ranges(
     let mut boundary = 0;
     while let Some(start) = earliest_url_scheme_start(&text[offset..], scanned) {
         let start = offset + start;
+        let end_quote = if allow_quoted_urls {
+            closing_quote(text[..start].trim_end().chars().next_back())
+        } else {
+            None
+        };
         while boundary < boundaries.len() && boundaries[boundary].0 <= start {
             scanned(UrlScanStep::Boundary, 1);
             boundary += 1;
@@ -62,7 +75,11 @@ fn scan_url_ranges(
                 boundary += 1;
             }
             scanned(UrlScanStep::Lexical, 1);
-            if character.is_whitespace() || is_fullwidth_url_punctuation(character) {
+            let quote_boundary =
+                allow_quoted_urls && (character == '"' || Some(character) == end_quote);
+            let fullwidth_boundary = is_fullwidth_url_punctuation(character)
+                && !(allow_quoted_urls && character == '」');
+            if character.is_whitespace() || quote_boundary || fullwidth_boundary {
                 end = index;
                 break;
             }
@@ -90,6 +107,9 @@ fn scan_url_ranges(
                 retained_end = index + character.len_utf8();
             }
         }
+        if end_quote.is_some_and(|quote| text[end..].trim_start().starts_with(quote)) {
+            retained_end = end;
+        }
         if retained_end > start {
             urls.push(start..retained_end);
         }
@@ -97,6 +117,16 @@ fn scan_url_ranges(
         offset = end;
     }
     urls
+}
+
+fn closing_quote(opening: Option<char>) -> Option<char> {
+    match opening? {
+        '"' => Some('"'),
+        '“' | '„' => Some('”'),
+        '«' => Some('»'),
+        '「' => Some('」'),
+        _ => None,
+    }
 }
 
 fn markdown_boundaries(
@@ -156,7 +186,7 @@ fn markdown_boundaries(
         .iter()
         .filter_map(|&(offset, opening)| opening.is_none().then_some(offset))
         .collect();
-    scan_url_ranges(text, &boundaries, scanned, |end| stops.push(end));
+    scan_url_ranges(text, &boundaries, false, scanned, |end| stops.push(end));
     stops.sort_unstable();
     stops.dedup();
     let mut stop = stops.len();
@@ -233,6 +263,29 @@ fn is_fullwidth_url_punctuation(character: char) -> bool {
 mod tests {
     use super::*;
     use crate::completeness::preserved_urls;
+
+    #[test]
+    fn structured_urls_distinguish_delimiters_from_path_characters() {
+        let source = concat!(
+            "On a 10\" screen use \"https://example.test/a!\",\"https://example.test/b?\". ",
+            "Then choose « https://example.test/c! » or https://example.test/“one” now. ",
+            "Finally visit https://example.test/d!"
+        );
+        let urls: Vec<_> = structured_url_ranges(source)
+            .into_iter()
+            .map(|span| &source[span])
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.test/a!",
+                "https://example.test/b?",
+                "https://example.test/c!",
+                "https://example.test/“one”",
+                "https://example.test/d",
+            ]
+        );
+    }
 
     #[test]
     fn parser_owners_bound_urls_without_clipping_internal_punctuation() {

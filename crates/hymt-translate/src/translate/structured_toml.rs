@@ -5,7 +5,7 @@ use super::{
     translate_text_planned, PlanningPolicy, TranslationCtx,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use hymt_core::completeness::{preserved_placeholder_ranges, preserved_url_ranges};
+use hymt_core::completeness::{preserved_placeholder_ranges, structured_url_ranges};
 use hymt_core::templates::{PromptOpts, TemplateType};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::{cmp::Reverse, collections::BTreeMap, ops::Range};
@@ -208,11 +208,22 @@ fn decode_component(component: &str) -> Result<String> {
 
 fn validate_field(field: &Field, translation: &str) -> Result<()> {
     ensure!(
-        protected_values(&field.text) == protected_values(translation),
+        protected_values(&field.text) == protected_values(translation)
+            && link_destinations(&field.text) == link_destinations(translation),
         "protected URLs or placeholders changed in TOML field {:?}",
         field.path
     );
     Ok(())
+}
+
+fn link_destinations(text: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for event in Parser::new(text) {
+        if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event {
+            *counts.entry(dest_url.into_string()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 pub(super) fn is_placeholder_prose(text: &str) -> bool {
@@ -278,14 +289,11 @@ fn field_placeholder_ranges(text: &str) -> Vec<Range<usize>> {
 
 fn protected_values(text: &str) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
-    for span in field_placeholder_ranges(text) {
+    for span in field_placeholder_ranges(text)
+        .into_iter()
+        .chain(structured_url_ranges(text))
+    {
         *counts.entry(&text[span]).or_default() += 1;
-    }
-    // Literal double quotes can delimit a URL but cannot be part of it.
-    for piece in text.split('"') {
-        for span in preserved_url_ranges(piece) {
-            *counts.entry(&piece[span]).or_default() += 1;
-        }
     }
     counts
 }
@@ -293,6 +301,23 @@ fn protected_values(text: &str) -> BTreeMap<&str, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_toml_preserves_explicit_quoted_url_suffix() {
+        let source = r#"message = 'On the 10" screen, visit "https://example.test/alerts!" now.'"#;
+        let plan = TomlTranslation::new(source, &["/message".to_owned()]).unwrap();
+        let field = &plan.fields[0];
+        assert!(validate_field(
+            field,
+            "Visitez « https://example.test/alerts! » maintenant !"
+        )
+        .is_ok());
+        assert!(validate_field(
+            field,
+            r#"Visitez "https://example.test/alerts" maintenant !"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn structured_toml_distinguishes_nested_placeholders_from_url_delimiters() {

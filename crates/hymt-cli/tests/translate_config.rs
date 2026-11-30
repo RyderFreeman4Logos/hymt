@@ -311,3 +311,59 @@ async fn translate_config_rejects_invalid_fields_and_placeholder_changes_atomica
         "{posts:?}"
     );
 }
+
+#[tokio::test]
+async fn translate_config_preserves_punctuation_inside_markdown_destinations() {
+    let mut fixture = Fixture::new(|prompt| {
+        if prompt.contains("Current alerts") {
+            "Lire les [alertes](https://example.test/alerts) maintenant."
+        } else {
+            assert!(prompt.contains("Recent alerts"), "{prompt}");
+            "Lire les [alertes](https://example.test/alerts!) maintenant !"
+        }
+    })
+    .await;
+    let input = fixture.home.join("input.toml");
+    let output = fixture.home.join("out.toml");
+    let command = [
+        "-l",
+        "fr",
+        "translate-config",
+        "input.toml",
+        "--field",
+        "/message",
+        "--output",
+        "out.toml",
+    ];
+    std::fs::write(&output, "previous contents").unwrap();
+    std::fs::write(
+        &input,
+        "message = 'Current alerts: read [alerts](https://example.test/alerts!) now.'",
+    )
+    .unwrap();
+    let failed = fixture.run(&command).await;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("protected URLs"));
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "previous contents"
+    );
+
+    std::fs::write(
+        input,
+        "message = 'Recent alerts: read [alerts](https://example.test/alerts!) now.'",
+    )
+    .unwrap();
+    let succeeded = fixture.run(&command).await;
+    fixture.stop().await;
+    assert!(
+        succeeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(output).unwrap(),
+        "message = \"Lire les [alertes](https://example.test/alerts!) maintenant !\""
+    );
+}

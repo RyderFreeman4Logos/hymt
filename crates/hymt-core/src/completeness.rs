@@ -9,8 +9,8 @@ pub use json_content::json_string_values;
 mod placeholders;
 pub use placeholders::{preserved_placeholder_ranges, preserved_placeholders};
 mod urls;
-pub use urls::preserved_url_ranges;
 pub use urls::urls as preserved_urls;
+pub use urls::{preserved_url_ranges, structured_url_ranges};
 
 /// Bump app-cache keys when mechanical output admission changes.
 pub const OUTPUT_ADMISSION_VERSION: &[u8] = b"input-only-v3";
