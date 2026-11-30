@@ -231,16 +231,26 @@ fn validate_structured_text(label: &str, source: &str, translation: &str) -> Res
     Ok(())
 }
 
-fn protected_markdown_urls(text: &str) -> BTreeMap<String, usize> {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MarkdownUrl {
+    Destination(String),
+    InlineCode(String),
+}
+
+fn protected_markdown_urls(text: &str) -> BTreeMap<MarkdownUrl, usize> {
     let mut counts = BTreeMap::new();
     for event in Parser::new(text) {
         let literal = match event {
-            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                MarkdownUrl::Destination(dest_url.into_string())
+            }
             // Code spans give literal URL punctuation a parser-owned boundary.
-            Event::Code(code) if code.contains("https://") || code.contains("http://") => code,
+            Event::Code(code) if code.contains("https://") || code.contains("http://") => {
+                MarkdownUrl::InlineCode(code.into_string())
+            }
             _ => continue,
         };
-        *counts.entry(literal.into_string()).or_default() += 1;
+        *counts.entry(literal).or_default() += 1;
     }
     counts
 }
@@ -336,6 +346,15 @@ mod tests {
             assert!(validate_structured_text("message", &source, &valid).is_ok());
             assert!(validate_structured_text("message", &source, &valid.replace('!', "")).is_err());
         }
+    }
+
+    #[test]
+    fn structured_toml_keeps_link_destinations_separate_from_code_urls() {
+        let source = "See [guide](https://a.test) and `https://b.test`.";
+        let valid = "Voir [le guide](https://a.test) et `https://b.test`.";
+        let swapped = "Voir [le guide](https://b.test) et `https://a.test`.";
+        assert!(validate_structured_text("message", source, valid).is_ok());
+        assert!(validate_structured_text("message", source, swapped).is_err());
     }
 
     #[test]
