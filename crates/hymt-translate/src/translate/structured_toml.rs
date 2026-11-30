@@ -225,18 +225,22 @@ fn validate_structured_text(label: &str, source: &str, translation: &str) -> Res
     ensure!(
         source == translation
             || (protected_values(source) == protected_values(translation)
-                && link_destinations(source) == link_destinations(translation)),
+                && protected_markdown_urls(source) == protected_markdown_urls(translation)),
         "protected URLs or placeholders changed in {label}"
     );
     Ok(())
 }
 
-fn link_destinations(text: &str) -> BTreeMap<String, usize> {
+fn protected_markdown_urls(text: &str) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for event in Parser::new(text) {
-        if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event {
-            *counts.entry(dest_url.into_string()).or_default() += 1;
-        }
+        let literal = match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
+            // Code spans give literal URL punctuation a parser-owned boundary.
+            Event::Code(code) if code.contains("https://") || code.contains("http://") => code,
+            _ => continue,
+        };
+        *counts.entry(literal.into_string()).or_default() += 1;
     }
     counts
 }
@@ -319,6 +323,19 @@ mod tests {
 
     fn validate_field(field: &Field, translation: &str) -> Result<()> {
         validate_structured_text(&field.path, &field.text, translation)
+    }
+
+    #[test]
+    fn structured_toml_preserves_the_full_url_in_inline_code() {
+        for code in [
+            "https://example.test/status!",
+            "curl https://example.test/status!",
+        ] {
+            let source = format!("Open `{code}` now.");
+            let valid = format!("Ouvrez `{code}` maintenant.");
+            assert!(validate_structured_text("message", &source, &valid).is_ok());
+            assert!(validate_structured_text("message", &source, &valid.replace('!', "")).is_err());
+        }
     }
 
     #[test]
