@@ -64,31 +64,31 @@ fn pinned_hub_snapshot_can_seed_the_tokenizer_offline() {
     use sha2::{Digest, Sha256};
 
     let dir = tempfile::tempdir().unwrap();
+    let revision = ModelProfile::HyMt3_7b.tokenizer().unwrap().revision;
     let repo = dir.path().join("models--tencent--Hy-MT3-7B");
-    std::fs::create_dir_all(repo.join("refs")).unwrap();
-    std::fs::write(repo.join("refs/revision"), "revision").unwrap();
-    let snapshot = repo.join("snapshots/revision");
+    let snapshot = repo.join("snapshots").join(revision);
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::write(snapshot.join("tokenizer.json"), b"pinned tokenizer").unwrap();
     let expected = format!("{:x}", Sha256::digest(b"pinned tokenizer"));
-    let cache = hf_hub::Cache::new(dir.path().into()).repo(hf_hub::Repo::with_revision(
+    let cache = hf_hub::Cache::new(dir.path().into());
+    let repo = hf_hub::Repo::with_revision(
         "tencent/Hy-MT3-7B".into(),
         hf_hub::RepoType::Model,
-        "revision".into(),
-    ));
+        revision.into(),
+    );
 
-    let bytes = crate::verified_hub_tokenizer(&cache, Some(&expected)).unwrap();
+    let bytes = crate::verified_hub_tokenizer(&cache, &repo, Some(&expected)).unwrap();
     let dest = dir.path().join("tokenizer.json");
     crate::publish_tokenizer(&dest, &bytes, Some(&expected)).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"pinned tokenizer");
-    assert!(crate::verified_hub_tokenizer(&cache, Some("wrong digest")).is_none());
+    assert!(crate::verified_hub_tokenizer(&cache, &repo, Some("wrong digest")).is_none());
     std::fs::File::options()
         .write(true)
         .open(snapshot.join("tokenizer.json"))
         .unwrap()
         .set_len(crate::MAX_TOKENIZER_BYTES + 1)
         .unwrap();
-    assert!(crate::verified_hub_tokenizer(&cache, None).is_none());
+    assert!(crate::verified_hub_tokenizer(&cache, &repo, None).is_none());
 }
 
 #[cfg(feature = "tokenizer")]

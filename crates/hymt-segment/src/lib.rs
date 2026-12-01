@@ -70,7 +70,7 @@ pub fn ensure_tokenizer(
         let cached = if force_download {
             None
         } else {
-            verified_hub_tokenizer(&hf_hub::Cache::default().repo(repo), expected_sha256)
+            verified_hub_tokenizer(&hf_hub::Cache::default(), &repo, expected_sha256)
         };
         let bytes = match cached {
             Some(bytes) => bytes,
@@ -97,10 +97,17 @@ pub fn ensure_tokenizer(
 
 #[cfg(feature = "tokenizer")]
 fn verified_hub_tokenizer(
-    cache: &hf_hub::CacheRepo,
+    cache: &hf_hub::Cache,
+    repo: &hf_hub::Repo,
     expected_sha256: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let path = cache.get(TOKENIZER_FILENAME)?;
+    // Full commit snapshots do not require a refs entry in the Hub cache.
+    let path = cache
+        .path()
+        .join(repo.folder_name())
+        .join("snapshots")
+        .join(repo.revision())
+        .join(TOKENIZER_FILENAME);
     let metadata = path.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_TOKENIZER_BYTES {
         return None;
