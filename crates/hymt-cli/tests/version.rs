@@ -25,4 +25,20 @@ fn version_reports_embedded_git_revision() {
         assert!(output.stderr.is_empty());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     }
+
+    let telegram = Command::new(env!("CARGO_BIN_EXE_hymt"))
+        .args(["telegram", "--version"])
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .output()
+        .expect("probe Telegram build support outside the source checkout");
+    if cfg!(feature = "telegram") {
+        assert!(telegram.status.success());
+        assert!(telegram.stderr.is_empty());
+        assert!(String::from_utf8(telegram.stdout)
+            .unwrap()
+            .ends_with(expected.strip_prefix("hymt").unwrap()));
+    } else {
+        assert_eq!(telegram.status.code(), Some(2));
+    }
 }

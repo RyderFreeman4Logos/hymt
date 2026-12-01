@@ -14,7 +14,9 @@ root=${!#}
 mkdir -- "$root/bin"
 revision=$(git rev-parse HEAD)
 if [[ $INSTALL_MODE == wrong ]]; then revision=wrong; fi
-printf '#!/usr/bin/env bash\ncase "$1" in\n --version) printf "hymt 0.1.0 (git %s)\\n";;\n telegram) test "$2" = --help;;\n *) exit 2;;\nesac\n' "$revision" > "$root/bin/hymt"
+telegram_version=true
+if [[ $INSTALL_MODE == no-telegram ]]; then telegram_version=false; fi
+printf '#!/usr/bin/env bash\ncase "$1" in\n --version) printf "hymt 0.1.0 (git %s)\\n";;\n telegram) [[ "$2" == --help || ( "$2" == --version && %s == true ) ]];;\n *) exit 2;;\nesac\n' "$revision" "$telegram_version" > "$root/bin/hymt"
 chmod 700 "$root/bin/hymt"
 "#;
 
@@ -26,12 +28,11 @@ fn executable(path: &Path, contents: &str) {
 #[tokio::test]
 async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_on_failure() {
     let fixture = Fixture::new().await;
-    for file in ["justfile", "scripts/sync-main.sh"] {
+    for file in [".gitignore", "justfile", "scripts/sync-main.sh"] {
         fs::copy(source_root().join(file), fixture.repo.join(file)).unwrap();
     }
-    fs::write(fixture.repo.join(".git/info/exclude"), "/target\n").unwrap();
     fixture
-        .git(&["add", "justfile", "scripts/sync-main.sh"])
+        .git(&["add", ".gitignore", "justfile", "scripts/sync-main.sh"])
         .await;
     fixture.git(&["commit", "-m", "fixture installer"]).await;
     fixture.git(&["switch", "main"]).await;
@@ -97,8 +98,15 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     };
 
     let dirty = fixture.repo.join("untracked");
+    fixture
+        .git(&["config", "status.showUntrackedFiles", "no"])
+        .await;
     fs::write(&dirty, "local").unwrap();
-    assert!(!fixture.output(sync("ok")).await.status.success());
+    let dirty_result = fixture.output(sync("ok")).await;
+    assert!(!dirty_result.status.success());
+    assert!(
+        String::from_utf8_lossy(&dirty_result.stderr).contains("the checkout has local changes")
+    );
     assert!(!capture.exists());
     fs::remove_file(&dirty).unwrap();
 
@@ -126,6 +134,12 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     );
     assert_eq!(fs::read_to_string(&installed).unwrap(), old);
 
+    let no_telegram = fixture.output(sync("no-telegram")).await;
+    assert!(!no_telegram.status.success());
+    assert!(String::from_utf8_lossy(&no_telegram.stderr)
+        .contains("staged binary lacks Telegram support"));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), old);
+
     let success = fixture.output(sync("ok")).await;
     assert!(
         success.status.success(),
@@ -136,7 +150,9 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
         String::from_utf8_lossy(&success.stdout).contains(&format!("hymt 0.1.0 (git {accepted})"))
     );
     let args = fs::read_to_string(&capture).unwrap();
-    assert!(args.contains("\n--locked\n--force\n--root\n"));
+    assert!(args.contains(
+        "\n--locked\n--force\n--target-dir\ntarget\n--config\nbuild.build-dir=\"target\"\n--root\n"
+    ));
     assert!(args.contains(&format!("{}/hymt-install.", stage_parent.display())));
     assert_eq!(fs::read_link(home.join("tmp")).unwrap(), stage_parent);
     assert!(!capture.with_extension("uv").exists());
@@ -148,6 +164,18 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     );
 
     let accepted_binary = fs::read(&installed).unwrap();
+    let cli_only = format!(
+        "#!/usr/bin/env bash\ncase \"$1\" in\n --version) printf 'hymt 0.1.0 (git {accepted})\\n';;\n telegram) test \"$2\" = --help;;\n *) exit 2;;\nesac\n"
+    );
+    executable(&installed, &cli_only);
+    assert!(fixture.output(sync("ok")).await.status.success());
+    assert!(
+        capture.exists(),
+        "the accepted revision needs Telegram support"
+    );
+    assert_eq!(fs::read(&installed).unwrap(), accepted_binary);
+    fs::remove_file(&capture).unwrap();
+
     fixture
         .git(&["commit", "--allow-empty", "-m", "local main only"])
         .await;

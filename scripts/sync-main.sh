@@ -8,7 +8,7 @@ fail() {
 
 require_clean_checkout() {
     local changes
-    changes=$(git status --porcelain=v1) || fail "cannot inspect the checkout"
+    changes=$(git status --porcelain=v1 --untracked-files=all) || fail "cannot inspect the checkout"
     [[ -z $changes ]] || fail "the checkout has local changes"
 }
 
@@ -26,8 +26,6 @@ has_revision() {
 }
 
 prepare_build_storage() {
-    [[ ! -v CARGO_TARGET_DIR && ! -v CARGO_BUILD_TARGET_DIR ]] ||
-        fail "Cargo target overrides are not supported"
     local mirror ssd_device parent mode
     mirror="/ssd/mirror-rootfs$(pwd -L)/target"
     [[ -L target && $(readlink target) == "$mirror" && -d target ]] ||
@@ -65,7 +63,7 @@ revision=$(git rev-parse --verify refs/remotes/origin/main)
 require_accepted_main
 
 installed="$bin_dir/hymt"
-if ! has_revision "$installed" || ! "$installed" telegram --help >/dev/null 2>&1; then
+if ! has_revision "$installed" || ! "$installed" telegram --version >/dev/null 2>&1; then
     prepare_build_storage
     stage=$(mktemp -d -- "$stage_parent/hymt-install.XXXXXXXX")
     replacement=
@@ -75,10 +73,11 @@ if ! has_revision "$installed" || ! "$installed" telegram --help >/dev/null 2>&1
     replacement=$(mktemp -- "$bin_dir/.hymt.XXXXXXXX")
     install -m 700 -- "$stage/bin/hymt" "$replacement"
     has_revision "$replacement" || fail "staged binary reports the wrong revision"
-    "$replacement" telegram --help >/dev/null
+    "$replacement" telegram --version >/dev/null 2>&1 || fail "staged binary lacks Telegram support"
     require_accepted_main
     mv -fT -- "$replacement" "$installed"
 fi
 
 has_revision "$installed" || fail "installed executable reports the wrong revision"
+"$installed" telegram --version >/dev/null 2>&1 || fail "installed binary lacks Telegram support"
 "$installed" --version

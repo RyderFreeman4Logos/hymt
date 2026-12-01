@@ -122,11 +122,11 @@ _install-cli root="":
     if [[ -n "${RUSTUP_TOOLCHAIN:-}" ]]; then
         toolchain=("+${RUSTUP_TOOLCHAIN}")
     fi
-    install_root=()
+    staged_install=()
     if [[ -n "${1:-}" ]]; then
-        install_root=(--root "$1")
+        staged_install=(--target-dir target --config 'build.build-dir="target"' --root "$1")
     fi
-    {{_io_prefix}} cargo "${toolchain[@]}" install --path "{{_repo_root}}/crates/hymt-cli" --locked --force "${install_root[@]}"
+    {{_io_prefix}} cargo "${toolchain[@]}" install --path "{{_repo_root}}/crates/hymt-cli" --locked --force "${staged_install[@]}"
 
 # Install the shared inference cache independently of the Rust CLI.
 install-inference-cache:
