@@ -5,6 +5,7 @@ use super::{
     translate_text_planned, PlanningPolicy, TranslationCtx,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use hymt_core::completeness::{preserved_placeholder_ranges, structured_url_ranges};
 use hymt_core::templates::{PromptOpts, TemplateType};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -125,6 +126,7 @@ impl<'a> TomlTranslation<'a> {
     }
 }
 
+/// Translate fields concurrently while preserving the input order of results and errors.
 pub(super) async fn translate_structured_texts<'a>(
     strings: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
     target_lang: &str,
@@ -150,35 +152,40 @@ pub(super) async fn translate_structured_texts<'a>(
     let mut opts = opts.clone();
     opts.warn_only_completeness = Some(false);
     let document = effective_document_translation_policy(&opts, invocation.config);
-    let strings = strings.into_iter();
-    let mut translations = Vec::with_capacity(strings.size_hint().0);
-    for (index, (path, text)) in strings.enumerate() {
-        let label = match path {
-            Some(path) => format!("TOML field {path:?}"),
-            None => format!("structured string {}", index + 1),
-        };
-        let plan = plan_translation_input(
-            text,
-            target_lang,
-            invocation.config,
-            invocation.segmenter,
-            template,
-            &opts,
-            PlanningPolicy {
-                document,
-                keep_field_placeholder_context: true,
-            },
-        )
-        .with_context(|| format!("planning {label}"))?;
-        let result =
-            translate_text_planned(text, target_lang, template, &opts, &invocation, plan, false)
-                .await
-                .with_context(|| format!("translating {label}"))?;
-        ensure!(!result.is_completeness_degraded(), "incomplete {label}");
-        validate_structured_text(&label, text, &result.text)?;
-        translations.push(result.text);
-    }
-    Ok(translations)
+    let translate = |(index, (path, text))| {
+        let invocation = &invocation;
+        let opts = &opts;
+        async move {
+            let label = match path {
+                Some(path) => format!("TOML field {path:?}"),
+                None => format!("structured string {}", index + 1),
+            };
+            let plan = plan_translation_input(
+                text,
+                target_lang,
+                invocation.config,
+                invocation.segmenter,
+                template,
+                opts,
+                PlanningPolicy {
+                    document,
+                    keep_field_placeholder_context: true,
+                },
+            )
+            .with_context(|| format!("planning {label}"))?;
+            let result =
+                translate_text_planned(text, target_lang, template, opts, invocation, plan, false)
+                    .await
+                    .with_context(|| format!("translating {label}"))?;
+            ensure!(!result.is_completeness_degraded(), "incomplete {label}");
+            validate_structured_text(&label, text, &result.text)?;
+            Ok(result.text)
+        }
+    };
+    stream::iter(strings.into_iter().enumerate().map(translate))
+        .buffered(client.concurrency())
+        .try_collect()
+        .await
 }
 
 fn resolve<'a>(mut item: &'a Item, path: &str) -> Result<&'a Value> {

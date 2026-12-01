@@ -10,6 +10,7 @@ hymt-segment = { path = "../hymt-segment" }
 hymt-client = { path = "../hymt-client" }
 hymt-cache = { path = "../hymt-cache" }
 anyhow = { workspace = true }
+futures-util = "0.3"
 tokio = { workspace = true }
 tokio-stream = "0.1"
 serde = { workspace = true }

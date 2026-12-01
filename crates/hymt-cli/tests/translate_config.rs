@@ -1,3 +1,4 @@
+use std::future::{ready, Future};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -5,15 +6,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 struct Request {
     headers: String,
     body: Value,
 }
+
+type MockReply = (&'static str, Option<oneshot::Sender<()>>);
 
 struct Fixture {
     home: PathBuf,
@@ -22,7 +26,14 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(reply: impl Fn(&str) -> &'static str + Send + 'static) -> Self {
+    async fn new(reply: impl Fn(&str) -> &'static str + Send + Sync + 'static) -> Self {
+        Self::with_reply(move |input| ready((reply(&input), None))).await
+    }
+
+    async fn with_reply<F>(reply: impl Fn(String) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = MockReply> + Send + 'static,
+    {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -42,50 +53,21 @@ impl Fixture {
         .unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&requests);
+        let reply = Arc::new(reply);
         let provider = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut reader = BufReader::new(&mut socket);
-                let mut headers = String::new();
-                loop {
-                    let mut line = String::new();
-                    let size = reader.read_line(&mut line).await.unwrap();
-                    assert_ne!(size, 0, "incomplete synthetic request");
-                    if line == "\r\n" {
-                        break;
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accept = listener.accept() => {
+                        let (socket, _) = accept.unwrap();
+                        let observed = Arc::clone(&observed);
+                        let reply = Arc::clone(&reply);
+                        connections.spawn(async move {
+                            serve_request(socket, &observed, reply.as_ref()).await;
+                        });
                     }
-                    headers.push_str(&line);
+                    Some(result) = connections.join_next() => result.unwrap(),
                 }
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or_default();
-                assert!(length <= 32768);
-                let mut bytes = vec![0; length];
-                reader.read_exact(&mut bytes).await.unwrap();
-                let body = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes).unwrap()
-                };
-                let response = if headers.starts_with("GET /v1/models ") {
-                    json!({"data": [{"id": "test-model"}]})
-                } else {
-                    assert!(headers.starts_with("POST /v1/chat/completions "));
-                    let input = body["messages"][0]["content"].as_str().unwrap();
-                    let content = reply(input);
-                    json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
-                };
-                observed.lock().unwrap().push(Request { headers, body });
-                let body = response.to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
         Self {
@@ -117,6 +99,63 @@ impl Fixture {
         self.provider.abort();
         let error = (&mut self.provider).await.unwrap_err();
         assert!(error.is_cancelled(), "mock provider failed: {error}");
+    }
+}
+
+async fn serve_request<F>(
+    mut socket: TcpStream,
+    observed: &Mutex<Vec<Request>>,
+    reply: &impl Fn(String) -> F,
+) where
+    F: Future<Output = MockReply>,
+{
+    let mut reader = BufReader::new(&mut socket);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let size = reader.read_line(&mut line).await.unwrap();
+        assert_ne!(size, 0, "incomplete synthetic request");
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or_default();
+    assert!(length <= 32768);
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await.unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let (response, sent) = if headers.starts_with("GET /v1/models ") {
+        (json!({"data": [{"id": "test-model"}]}), None)
+    } else {
+        assert!(headers.starts_with("POST /v1/chat/completions "));
+        let input = body["messages"][0]["content"].as_str().unwrap();
+        let (content, sent) = reply(input.to_owned()).await;
+        (
+            json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}),
+            sent,
+        )
+    };
+    observed.lock().unwrap().push(Request { headers, body });
+    let body = response.to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    if let Some(sent) = sent {
+        sent.send(()).unwrap();
     }
 }
 
@@ -229,12 +268,24 @@ async fn translate_config_without_fields_validates_and_passes_through_without_ba
 
 #[tokio::test]
 async fn translate_config_rejects_invalid_fields_and_placeholder_changes_atomically() {
-    let mut fixture = Fixture::new(|prompt| {
-        if prompt.contains("Welcome to the portal") {
-            "Bienvenue sur le portail"
-        } else {
-            assert!(prompt.contains("Welcome to our site"), "{prompt}");
-            "Bonjour {user} {user} {introduced}"
+    let later_request_arrived = Arc::new(Notify::new());
+    let mut fixture = Fixture::with_reply(move |prompt| {
+        let later_request_arrived = Arc::clone(&later_request_arrived);
+        async move {
+            if prompt.contains("Welcome to the portal") {
+                return ("Bienvenue sur le portail", None);
+            }
+            if prompt.contains("Read your session status") {
+                // Leave this admitted request pending until fixture shutdown.
+                later_request_arrived.notify_one();
+                return std::future::pending().await;
+            }
+            if prompt.contains("Open this page") {
+                later_request_arrived.notified().await;
+            } else {
+                assert!(prompt.contains("Welcome to our site"), "{prompt}");
+            }
+            ("Bonjour {user} {user} {introduced}", None)
         }
     })
     .await;
@@ -270,46 +321,57 @@ async fn translate_config_rejects_invalid_fields_and_placeholder_changes_atomica
         assert!(fixture.requests.lock().unwrap().is_empty(), "{flags:?}");
     }
 
-    let output = fixture
-        .run(&[
-            "translate-config",
-            "input.toml",
-            "-l",
-            "fr",
-            "--field",
-            "/server/message",
-            "--field",
-            "/server/banner",
-            "--output",
-            "out.toml",
-        ])
-        .await;
+    let first_invalid = concat!(
+        "[server]\nmessage = \"Open this page, {user}! View your dashboard.\"\n",
+        "banner = \"Read your session status\"\n",
+    );
+    for (concurrency, contents, invalid_field) in [
+        ("1", source, "/server/banner"),
+        ("2", first_invalid, "/server/message"),
+    ] {
+        std::fs::write(&path, contents).unwrap();
+        let output = fixture
+            .run(&[
+                "translate-config",
+                "input.toml",
+                "-l",
+                "fr",
+                "--concurrency",
+                concurrency,
+                "--field",
+                "/server/message",
+                "--field",
+                "/server/banner",
+                "--output",
+                "out.toml",
+            ])
+            .await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("placeholder") && stderr.contains(invalid_field),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), contents.as_bytes());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"previous contents");
+        assert!(!fixture.home.join(".local/share/hymt/history.db").exists());
+        if concurrency == "1" {
+            let requests = fixture.requests.lock().unwrap();
+            let posts: Vec<_> = requests
+                .iter()
+                .filter(|request| request.headers.starts_with("POST "))
+                .map(|request| request.body["messages"][0]["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(posts.len(), 2, "{posts:?}");
+            assert!(posts[0].contains("Welcome to the portal"), "{posts:?}");
+            assert!(
+                posts[1].contains("Welcome to our site, {user}! View your dashboard."),
+                "{posts:?}"
+            );
+        }
+    }
     fixture.stop().await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("placeholder") && stderr.contains("/server/banner"),
-        "{stderr}"
-    );
-    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
-    assert_eq!(
-        std::fs::read_to_string(destination).unwrap(),
-        "previous contents"
-    );
-    assert!(!fixture.home.join(".local/share/hymt/history.db").exists());
-    let requests = fixture.requests.lock().unwrap();
-    let posts: Vec<_> = requests
-        .iter()
-        .filter(|request| request.headers.starts_with("POST "))
-        .map(|request| request.body["messages"][0]["content"].as_str().unwrap())
-        .collect();
-    assert_eq!(posts.len(), 2, "{posts:?}");
-    assert!(posts[0].contains("Welcome to the portal"), "{posts:?}");
-    assert!(
-        posts[1].contains("Welcome to our site, {user}! View your dashboard."),
-        "{posts:?}"
-    );
 }
 
 #[tokio::test]
@@ -435,6 +497,100 @@ async fn translate_config_readable_localizes_keys_and_values_in_three_formats() 
         .filter(|request| request.headers.starts_with("POST "))
         .collect();
     assert_eq!(posts.len(), 15);
+}
+
+#[tokio::test]
+async fn translate_config_overlaps_fields_and_keeps_results_in_source_order() {
+    for concurrency in [1, 2] {
+        let (arrivals_tx, mut arrivals) = mpsc::unbounded_channel();
+        let mut fixture = Fixture::with_reply(move |prompt| {
+            let arrivals_tx = arrivals_tx.clone();
+            async move {
+                let (index, output) = [
+                    ("Alpha message", "Message alpha"),
+                    ("Beta message", "Message bêta"),
+                    ("Gamma message", "Message gamma"),
+                ]
+                .into_iter()
+                .enumerate()
+                .find_map(|(index, (source, output))| {
+                    prompt.ends_with(source).then_some((index, output))
+                })
+                .expect("unknown structured test string");
+                let (release, held) = oneshot::channel();
+                let (sent, written) = oneshot::channel();
+                arrivals_tx.send((index, release, written)).unwrap();
+                held.await.unwrap();
+                (output, Some(sent))
+            }
+        })
+        .await;
+        std::fs::write(
+            fixture.home.join("input.json"),
+            r#"["Gamma message", "Alpha message", "Beta message"]"#,
+        )
+        .unwrap();
+        let drive_provider = async {
+            let mut first_wave = Vec::with_capacity(concurrency);
+            for _ in 0..concurrency {
+                first_wave.push(arrivals.recv().await.unwrap());
+            }
+            first_wave.sort_unstable_by_key(|(index, _, _)| *index);
+            assert!(first_wave
+                .iter()
+                .map(|(index, _, _)| *index)
+                .eq(0..concurrency));
+            assert!(timeout(Duration::from_millis(100), arrivals.recv())
+                .await
+                .is_err());
+            for (_, release, written) in first_wave.into_iter().rev() {
+                release.send(()).unwrap();
+                written.await.unwrap();
+            }
+            for expected in concurrency..3 {
+                let (index, release, written) = arrivals.recv().await.unwrap();
+                assert_eq!(index, expected);
+                release.send(()).unwrap();
+                written.await.unwrap();
+            }
+        };
+        let concurrency_arg = concurrency.to_string();
+        let arguments = [
+            "-l",
+            "fr",
+            "--concurrency",
+            &concurrency_arg,
+            "translate-config",
+            "input.json",
+            "--readable",
+        ];
+        let (output, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(fixture.run(&arguments), drive_provider)
+        })
+        .await
+        .expect("expected the configured concurrent field requests to arrive");
+        fixture.stop().await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!(["Message gamma", "Message alpha", "Message bêta"])
+        );
+        assert!(!fixture.home.join(".local/share/hymt/history.db").exists());
+        let requests = fixture.requests.lock().unwrap();
+        let posts: Vec<_> = requests
+            .iter()
+            .filter(|request| request.headers.starts_with("POST "))
+            .collect();
+        assert_eq!(posts.len(), 3);
+        assert!(posts.iter().all(|request| request
+            .headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("x-hymt-cache-bypass: 1"))));
+    }
 }
 
 #[tokio::test]
