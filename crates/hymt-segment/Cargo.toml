@@ -6,11 +6,13 @@ license.workspace = true
 
 [features]
 default = ["tokenizer"]
-tokenizer = ["dep:tokenizers", "dep:hf-hub"]
+tokenizer = ["dep:tokenizers", "dep:hf-hub", "dep:tempfile", "dep:ureq"]
 
 [dependencies]
 hymt-core = { path = "../hymt-core" }
 thiserror = { workspace = true }
 sha2 = "0.10"
+tempfile = { version = "3", optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 hf-hub = { version = "0.3", optional = true }
+ureq = { version = "2.12", optional = true }

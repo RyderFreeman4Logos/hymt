@@ -876,8 +876,10 @@ dependencies = [
  "hf-hub",
  "hymt-core",
  "sha2",
+ "tempfile",
  "thiserror 1.0.69",
  "tokenizers",
+ "ureq",
 ]
 
 [[package]]

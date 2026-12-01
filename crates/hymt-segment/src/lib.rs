@@ -13,6 +13,8 @@ use hymt_core::model_profile::ModelProfile;
 use tokenizers::Tokenizer as HfTokenizer;
 
 const TOKENIZER_FILENAME: &str = "tokenizer.json";
+#[cfg(feature = "tokenizer")]
+const MAX_TOKENIZER_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Fallback token estimate: ~4 UTF-8 bytes per token (matches Python's _estimate_token_count).
 fn estimate_token_count(text: &str) -> usize {
@@ -23,13 +25,10 @@ fn estimate_token_count(text: &str) -> usize {
 }
 
 fn tokenizer_cache_dir(profile: ModelProfile) -> Option<PathBuf> {
-    profile.tokenizer().map(|_| {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"))
-            .join(".cache/hymt/tokenizer")
-            .join(profile.id())
-    })
+    profile.tokenizer()?;
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    home.is_absolute()
+        .then(|| home.join(".cache/hymt/tokenizer").join(profile.id()))
 }
 
 /// Cache path for a profile's pinned tokenizer, if it has one.
@@ -61,17 +60,161 @@ pub fn ensure_tokenizer(
         SegmentError::Download("tokenizer cache path has no parent directory".into())
     })?;
     std::fs::create_dir_all(cache_dir)?;
-    let api = hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
-    let downloaded = api
-        .repo(hf_hub::Repo::with_revision(
-            source.repo.to_owned(),
-            hf_hub::RepoType::Model,
-            source.revision.to_owned(),
-        ))
-        .get(TOKENIZER_FILENAME)
-        .map_err(|e| SegmentError::Download(e.to_string()))?;
-    std::fs::copy(&downloaded, &dest)?;
+    let repo = hf_hub::Repo::with_revision(
+        source.repo.to_owned(),
+        hf_hub::RepoType::Model,
+        source.revision.to_owned(),
+    );
+    let expected_sha256 = profile.tokenizer_sha256();
+    if profile == ModelProfile::HyMt3_7b {
+        let cached = if force_download {
+            None
+        } else {
+            verified_hub_tokenizer(&hf_hub::Cache::default(), &repo, expected_sha256)
+        };
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let url = format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    source.repo, source.revision, TOKENIZER_FILENAME
+                );
+                fetch_tokenizer(url)?
+            }
+        };
+        publish_tokenizer(&dest, &bytes, expected_sha256)?;
+    } else {
+        let api =
+            hf_hub::api::sync::Api::new().map_err(|e| SegmentError::Download(e.to_string()))?;
+        let downloaded = api
+            .repo(repo)
+            .get(TOKENIZER_FILENAME)
+            .map_err(|e| SegmentError::Download(e.to_string()))?;
+        replace_tokenizer(&dest, std::fs::File::open(downloaded)?)?;
+    }
     Ok(dest)
+}
+
+#[cfg(feature = "tokenizer")]
+fn verified_hub_tokenizer(
+    cache: &hf_hub::Cache,
+    repo: &hf_hub::Repo,
+    expected_sha256: Option<&str>,
+) -> Option<Vec<u8>> {
+    // Full commit snapshots do not require a refs entry in the Hub cache.
+    let path = cache
+        .path()
+        .join(repo.folder_name())
+        .join("snapshots")
+        .join(repo.revision())
+        .join(TOKENIZER_FILENAME);
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TOKENIZER_BYTES {
+        return None;
+    }
+    let bytes = bounded_tokenizer_bytes(std::fs::File::open(path).ok()?).ok()?;
+    tokenizer_digest_matches(&bytes, expected_sha256).then_some(bytes)
+}
+
+#[cfg(feature = "tokenizer")]
+fn fetch_tokenizer(url: String) -> Result<Vec<u8>, SegmentError> {
+    use std::{sync::Mutex, time::Duration};
+
+    // A system resolver can outlive the caller's deadline. Keep at most one such fetch per process.
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let timeout = Duration::from_secs(60);
+    within_download_deadline(timeout, move || {
+        let _guard = DOWNLOAD.try_lock().map_err(|_| {
+            SegmentError::Download("another tokenizer download is in progress".into())
+        })?;
+        let auth = hf_hub::Cache::default().token();
+        read_tokenizer(&tokenizer_agent(timeout), &url, auth.as_deref())
+    })
+}
+
+#[cfg(feature = "tokenizer")]
+fn tokenizer_agent(timeout: std::time::Duration) -> ureq::Agent {
+    ureq::builder()
+        .timeout(timeout)
+        .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
+        .build()
+}
+
+#[cfg(feature = "tokenizer")]
+fn within_download_deadline(
+    timeout: std::time::Duration,
+    download: impl FnOnce() -> Result<Vec<u8>, SegmentError> + Send + 'static,
+) -> Result<Vec<u8>, SegmentError> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = send.send(download());
+    })?;
+    receive.recv_timeout(timeout).map_err(|error| {
+        SegmentError::Download(format!("tokenizer download did not finish: {error}"))
+    })?
+}
+
+#[cfg(feature = "tokenizer")]
+fn read_tokenizer(
+    agent: &ureq::Agent,
+    url: &str,
+    hub_token: Option<&str>,
+) -> Result<Vec<u8>, SegmentError> {
+    let mut request = agent.get(url);
+    if let Some(token) = hub_token {
+        request = request.set("Authorization", &format!("Bearer {token}"));
+    }
+    let response = request
+        .call()
+        .map_err(|error| SegmentError::Download(error.to_string()))?;
+    bounded_tokenizer_bytes(response.into_reader())
+}
+
+#[cfg(feature = "tokenizer")]
+fn bounded_tokenizer_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, SegmentError> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_TOKENIZER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TOKENIZER_BYTES {
+        return Err(SegmentError::Download("tokenizer exceeds 32 MiB".into()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "tokenizer")]
+fn publish_tokenizer(
+    dest: &std::path::Path,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(), SegmentError> {
+    if !tokenizer_digest_matches(bytes, expected_sha256) {
+        return Err(SegmentError::Download("tokenizer SHA-256 mismatch".into()));
+    }
+    replace_tokenizer(dest, bytes)
+}
+
+#[cfg(feature = "tokenizer")]
+fn replace_tokenizer(
+    dest: &std::path::Path,
+    mut source: impl std::io::Read,
+) -> Result<(), SegmentError> {
+    let parent = dest.parent().ok_or_else(|| {
+        SegmentError::Download("tokenizer cache path has no parent directory".into())
+    })?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut source, &mut temp)?;
+    temp.persist(dest).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(feature = "tokenizer")]
+fn tokenizer_digest_matches(bytes: &[u8], expected_sha256: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+
+    expected_sha256.is_none_or(|expected| format!("{:x}", Sha256::digest(bytes)) == expected)
 }
 
 #[cfg(not(feature = "tokenizer"))]
@@ -88,12 +231,21 @@ pub fn has_tokenizer_support() -> bool {
     cfg!(feature = "tokenizer")
 }
 
-/// Create a segmenter using a cached tokenizer for the selected profile.
+/// Create a segmenter using the selected profile's cached tokenizer.
 ///
-/// Missing tokenizers intentionally retain the existing character-estimate
-/// fallback; `hymt tokenizer download` performs the explicit network fetch.
+/// On a cold Hy-MT3 cache, fetch its pinned tokenizer before planning. When the
+/// fetch is unavailable, the planner can still apply its configured fallback or
+/// require exact budgeting. Other profiles can be downloaded explicitly.
 pub fn create_segmenter(profile: ModelProfile) -> Result<Segmenter, SegmentError> {
-    match tokenizer_path(profile).filter(|path| path.exists()) {
+    let path = tokenizer_path(profile).filter(|path| path.exists());
+    let path = path.or_else(|| {
+        if profile == ModelProfile::HyMt3_7b && has_tokenizer_support() {
+            ensure_tokenizer(profile, false).ok()
+        } else {
+            None
+        }
+    });
+    match path {
         Some(path) => Segmenter::new(Some(path)),
         None => Ok(Segmenter::fallback()),
     }

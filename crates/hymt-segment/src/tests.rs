@@ -46,6 +46,159 @@ fn tokenizer_cache_is_scoped_to_the_selected_model_profile() {
     assert_eq!(crate::tokenizer_path(ModelProfile::Generic), None);
 }
 
+#[cfg(feature = "tokenizer")]
+#[test]
+fn wrong_tokenizer_digest_cannot_replace_cached_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, b"cached").unwrap();
+    let expected = ModelProfile::HyMt3_7b.tokenizer_sha256();
+
+    assert!(crate::publish_tokenizer(&path, b"unexpected", expected).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"cached");
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn pinned_hub_snapshot_can_seed_the_tokenizer_offline() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let revision = ModelProfile::HyMt3_7b.tokenizer().unwrap().revision;
+    let repo = dir.path().join("models--tencent--Hy-MT3-7B");
+    let snapshot = repo.join("snapshots").join(revision);
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("tokenizer.json"), b"pinned tokenizer").unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"pinned tokenizer"));
+    let cache = hf_hub::Cache::new(dir.path().into());
+    let repo = hf_hub::Repo::with_revision(
+        "tencent/Hy-MT3-7B".into(),
+        hf_hub::RepoType::Model,
+        revision.into(),
+    );
+
+    let bytes = crate::verified_hub_tokenizer(&cache, &repo, Some(&expected)).unwrap();
+    let dest = dir.path().join("tokenizer.json");
+    crate::publish_tokenizer(&dest, &bytes, Some(&expected)).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"pinned tokenizer");
+    assert!(crate::verified_hub_tokenizer(&cache, &repo, Some("wrong digest")).is_none());
+    std::fs::File::options()
+        .write(true)
+        .open(snapshot.join("tokenizer.json"))
+        .unwrap()
+        .set_len(crate::MAX_TOKENIZER_BYTES + 1)
+        .unwrap();
+    assert!(crate::verified_hub_tokenizer(&cache, &repo, None).is_none());
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn tokenizer_download_times_out_on_stalled_body() {
+    use std::io::{ErrorKind, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tokenizer.json", listener.local_addr().unwrap());
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npartial")
+            .unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+
+    let agent = ureq::builder().timeout(Duration::from_millis(500)).build();
+    let result = crate::read_tokenizer(&agent, &url, None);
+    drop(finished);
+    server.join().unwrap();
+    assert!(
+        matches!(result, Err(crate::SegmentError::Io(error)) if error.kind() == ErrorKind::TimedOut)
+    );
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn tokenizer_deadline_covers_stalled_resolution() {
+    use std::io::ErrorKind;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    let (entered, started) = mpsc::channel::<()>();
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let agent = ureq::builder()
+        .resolver(move |_: &str| {
+            let _ = entered.send(());
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            Err(ErrorKind::ConnectionRefused.into())
+        })
+        .build();
+
+    let result = crate::within_download_deadline(Duration::from_millis(500), move || {
+        crate::read_tokenizer(&agent, "http://tokenizer.invalid/", None)
+    });
+    let _ = release.send(());
+    assert!(started.try_recv().is_ok());
+    assert!(
+        matches!(result, Err(crate::SegmentError::Download(error)) if error.contains("timed out"))
+    );
+}
+
+#[cfg(feature = "tokenizer")]
+#[test]
+fn hub_auth_is_sent_on_initial_request_only() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn authorization(connection: &mut TcpStream) -> Option<String> {
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        BufReader::new(connection)
+            .lines()
+            .map(|line| line.unwrap())
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("Authorization")
+                    .then(|| value.trim().to_owned())
+            })
+    }
+
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/tokenizer.json", hub.local_addr().unwrap());
+    let redirected = format!("http://{}/blob", cdn.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut initial, _) = hub.accept().unwrap();
+        assert_eq!(
+            authorization(&mut initial).as_deref(),
+            Some("Bearer synthetic")
+        );
+        write!(
+            initial,
+            "HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let (mut incoming, _) = cdn.accept().unwrap();
+        assert!(authorization(&mut incoming).is_none());
+        incoming
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+
+    let response = crate::read_tokenizer(
+        &crate::tokenizer_agent(Duration::from_secs(2)),
+        &url,
+        Some("synthetic"),
+    );
+    assert_eq!(response.unwrap(), b"ok");
+    server.join().unwrap();
+}
+
 #[test]
 fn loads_bpe_tokenizer_json_with_fuse_unk_and_ignore_merges() {
     // Hy-MT2 tokenizer.json uses newer BPE fields that tokenizers <0.20 reject.

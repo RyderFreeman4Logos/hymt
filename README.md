@@ -3,17 +3,17 @@
 # hymt
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![Model](https://img.shields.io/badge/model-Hy--MT2-orange)
+![Model](https://img.shields.io/badge/model-Hy--MT3-orange)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)
 
-Hy-MT2 as a practical Rust CLI: tokenizer-aware segmentation, per-segment cache reuse, pipe-safe token streaming, Markdown-aware document translation, batch translation, command-output translation, and hot-reloadable config.
+Rust CLI for Hy-MT3 translation with tokenizer-aware segmentation, per-segment cache reuse, pipe-safe token streaming, Markdown-aware document translation, batch translation, command-output translation, and hot-reloadable config.
 
 `hymt` is designed for people who translate real terminal and Markdown workflows, not just one-off strings. It keeps progress on `stderr`, translation payloads on `stdout`, records history for ETA estimation, and can auto-file timing-divergence issues when the model behaves far outside historical expectations.
 
 ## Why hymt
 
 - Translate positional text, stdin, or files with one command.
-- Segment long inputs against the Hy-MT2 tokenizer instead of splitting blindly.
+- Segment long inputs against the selected model's tokenizer.
 - Opt in to application translation caches when you want segment and whole-output reuse.
 - Stream tokens from every chunk in source order by default, which keeps `| less`, `| bat`, and `| tee` workflows responsive. Atomic JSON and CLI help/usage/options-like input remain fully buffered.
 - Segment Markdown with structure-aware boundaries; see the mixed-language limitation below.
@@ -41,23 +41,22 @@ The documented and tested installation path is the Rust workspace on Linux x86_6
 
 ## Configure the endpoint
 
-On first use, `hymt` creates `~/.config/hymt/config.toml`. A typical setup looks like:
+On first use, `hymt` creates `~/.config/hymt/config.toml` for Hy-MT3 quality on `127.0.0.1:8401`. The supplied systemd unit binds to its configured Tailnet address. Point hymt at that listener or use the shared cache URL shown below.
 
 ```toml
 [endpoint]
-url = "http://100.78.159.38:8401/v1"
+url = "http://100.78.159.38:8402/v1"
 api_key = ""
-model = ""
-# Select one supported, tested Hy-MT2 profile, or use "generic" for an unprofiled endpoint.
-profile = "hy_mt2_7b"
+model = "hy-mt3-7b-q6_k-90aa8361"
+profile = "hy_mt3_7b"
 # Choose the adapter from the server implementation, not its URL.
 backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
-# `llama-server -c` is the service-wide allocation. The throughput unit uses
-# 65,536 total tokens across 8 slots; the quality unit uses 24,576 across 3.
-total_context = 65536
-parallel_slots = 8
+# `llama-server -c` is the service-wide allocation. The quality unit reserves
+# 8,192 tokens for its single slot.
+total_context = 8192
+parallel_slots = 1
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -65,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 8 # use 3 with hy-mt2-quality.service
+concurrency = 1
 stream = true
 config_version = 1
 timeout = 600
@@ -85,7 +84,7 @@ force_translate_all = false
 
 [inference]
 # The inference service owns sampler defaults. With no explicit override, hymt
-# omits every sampler field from the JSON request, including for Hy-MT2 profiles.
+# omits every sampler field from the JSON request.
 # Profiles remain tokenizer/model metadata and service-deployment guidance.
 
 [inference.override]
@@ -136,13 +135,13 @@ Normal preflight is fail-open: it warns, marks the inference fingerprint/cache i
 
 ## Model profile (`[endpoint].profile`)
 
-Set `[endpoint].profile` explicitly for a Hy-MT2 endpoint. The recognized values and their coverage are:
+Set `[endpoint].profile` to match the deployed model. The recognized values and their coverage are:
 
 | Value | Coverage |
 |---|---|
 | `hy_mt2_1_8b` | Tested Hy-MT2 1.8B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `hy_mt2_7b` | Tested Hy-MT2 7B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
-| `hy_mt3_7b` | Hy-MT3 7B candidate profile with a pinned tokenizer and verified chat framing. |
+| `hy_mt3_7b` | Hy-MT3 7B profile with a pinned tokenizer and verified chat framing. |
 | `hy_mt2_30b_a3b` | Tested Hy-MT2 30B-A3B profile with a pinned upstream tokenizer source and service-deployment sampling guidance. |
 | `generic` (or omitted) | Unprofiled mode: no tested Hy-MT2 tokenizer or sampling guidance. |
 
@@ -239,7 +238,7 @@ Application segment and whole-output caches default to off. Set `[cache].enabled
 With `[cache].enabled = true`, eligible completed runs also retain a bounded proof alongside the task output. Matching source, target, current rendered prompts and adapter request bytes, tokenizer, ordered ownership plan, limits and transport policy can replay locally before remote preflight, including strict preflight, when the service is unreachable. Historical runtime evidence stays inside replay validation and never authorizes new requests or cold timing samples. Missing, legacy, corrupt or changed evidence falls through to normal live behavior without emitting a tentative prefix. Complete runs with Verified identity qualify when every segment succeeds with its original logical prompt. Successful network retries resend the identical request and may populate proofs; protocol-completeness retries use a revised prompt and do not. Degraded results and legacy segment-cache hits do not populate proofs. Network retries and offline replays never calibrate cold timing. Stream and buffered request contracts remain separate. `hymt history --clear` deletes these proofs with their tasks. Replay checks request and transport evidence, without judging model text or attesting to the current backend.
 
 
-`hymt` plans each translation against the Hy-MT2 tokenizer and the selected prompt template. When application caching is enabled, translated segments are keyed by:
+`hymt` plans each translation against the selected model tokenizer and the selected prompt template. When application caching is enabled, translated segments are keyed by:
 
 - segment content hash
 - target language
@@ -281,8 +280,8 @@ Behavior:
 - Ordinary inline Markdown paragraphs use one complete request when source planning and the final request budget permit it. References, math, escaped syntax, block containers and oversized paragraphs use source-owned splitting; the assembler preserves literal sections and segment order without repairing model-authored markup or whitespace.
 - Transient connection failures, timeouts, HTTP 408/429/500/502/503/504, and interrupted response bodies retry up to `[translation].max_retries` (default `100` additional attempts; `0` still sends the initial request). One budget covers connection and body failures per request, with backoff of 0.5, 1, 2, 4, then at most 8 seconds. `translation.timeout` applies to each inference attempt. Required backend metadata/tokenization requests also retry, with a 3-second timeout per attempt; optional diagnostics remain single-attempt. Buffered output discards interrupted drafts and retries the same complete source chunk. On each chunk's initial progressive attempt, Optimistic streaming retries body interruptions only before any content token; after content arrives, an interruption fails without replaying that draft, even if an earlier chunk still delays its publication. Authentication/configuration errors and complete malformed JSON fail promptly. Exhaustion returns a segment-context error and never saves a partial chunk as a successful translation. Cancellation stops retrying. A 50-second outage can recover within the budget, but no finite budget guarantees recovery from a longer outage.
 - Protocol truncation (`length`) and missing stream termination retry up to `[completeness].max_retries`. For buffered output, exhaustion with `warn_only=true` retains the complete original paragraph with a visible notice; strict mode and atomic JSON input return errors. Optimistic streaming fails if the initial progressive attempt is incomplete after any content token, preserving any visible prefix without reporting success. If that initial attempt is incomplete without content, completeness retries remain fully buffered: unpublished drafts may recover under the configured retry budgets, and only a completed replacement is published once. Exhausted retries still fail in Optimistic mode. Retained results never populate successful caches, offline replay proofs or cold timing samples. Explicit library Paragraph mode retains failed source paragraphs before publication and appends its notice after the body; fully buffered output keeps the notice before the body. Exhausted network retries and permanent runtime/authentication/configuration/cancellation failures remain errors. A completed empty string is distinct from a missing response.
-- Source segments are bounded by the expansion/context budget and `[translation].max_source_tokens_per_segment` (default `384`, `0` disables). The conservative default avoids 7B models ending a long translation before their requested output limit; raise it only after validating complete output on the deployed endpoint. For a pinned Hy-MT2 profile with its tokenizer downloaded, the planner renders and counts the complete chat request (role framing, prompt/context, assistant marker, and the completeness-retry reservation) before reserving output tokens. `--plan` reports the counting source, profile/tokenizer/template identity, per-slot capacity, input/output breakdown, and any segment revisions.
-- If the active profile/template or tokenizer is unavailable, hymt prints an explicit stderr warning and applies a conservative `2x` input estimate plus a `64`-token chat-framing allowance. Set `[translation].strict_token_budget = true` to reject that approximate path instead; configure `[endpoint].profile` and run `hymt tokenizer download` for local budgeting.
+- Source segments are bounded by the expansion/context budget and `[translation].max_source_tokens_per_segment` (default `384`, `0` disables). The conservative default avoids 7B models ending a long translation before their requested output limit; raise it only after validating complete output on the deployed endpoint. For a pinned profile with its tokenizer available, the planner renders and counts the complete chat request (role framing, prompt/context, assistant marker, and the completeness-retry reservation) before reserving output tokens. `--plan` reports the counting source, profile/tokenizer/template identity, per-slot capacity, input/output breakdown, and any segment revisions.
+- If the active profile/template or tokenizer is unavailable, hymt prints an explicit stderr warning and applies a conservative `2x` input estimate plus a `64`-token chat-framing allowance. Set `[translation].strict_token_budget = true` to reject that approximate path instead; configure `[endpoint].profile` to match the service. Hy-MT3 downloads its tokenizer automatically.
 - Fenced code is preserved as source. When the planner excludes an oversized protected Markdown block, including a table, it warns and preserves the source bytes instead of splitting them for the model; surrounding prose can still translate. Atomic JSON that exceeds its budget is rejected before any translation request.
 
 ## Batch translate directory trees
@@ -366,9 +365,9 @@ After an interactive translation, `hymt` compares actual runtime with historical
 
 That makes it easier to track regressions in server settings, concurrency, or prompt behavior.
 
-## Hy-MT3 7B deployment candidates
+## Hy-MT3 7B deployment
 
-These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. Start with Q6_K and measure peak memory and translation fidelity on the target GPU before selecting a production mode.
+These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. The default deployment is Q6_K with one 8,192-token slot.
 
 | Unit | GGUF | KV cache | Total context | Slots | Per slot |
 |---|---|---|---:|---:|---:|
@@ -386,9 +385,9 @@ Download from [Xylolabs revision `5e67887f`](https://huggingface.co/Xylolabs/Hy-
 | `Hy-MT3-7B-Q5_K_M.gguf` | `7e484d81df7837bc8b3a5f8422b300b94b11d28d0d6820253390a2f4adbe7449` |
 | `Hy-MT3-7B-Q4_K_M.gguf` | `67d31e8e4de2eb89a30af8515ee38be4ddf3b9db56d12f809bd85e1637ee68b8` |
 
-`just install-hy-mt3-services` stages the unit files and reloads systemd. All model services share the Tailnet-only port 8401 and conflict with one another, including the Hy-MT2 units below. Use a maintenance window to stop the current model service and start exactly one candidate. Use direct port 8401 for uncached measurements. The existing shared cache can continue forwarding to port 8401 from 8402 after qualification. Where a cached-entry socket owns 8401, configure the candidate’s local systemd drop-in to bind the existing backend origin, such as `127.0.0.1:8403`. Run uncached measurements against that origin.
+`just install-hy-mt3-services` stages the unit files and reloads systemd. All model services conflict with one another, including the Hy-MT2 units below. Start `hy-mt3-quality.service` and enable it once healthy. Disable the previous model's boot unit after switching. Where a cached-entry socket owns port 8401, bind Hy-MT3 to a loopback origin such as `127.0.0.1:8404` with a systemd drop-in, and point the cache at that origin. Use the model's own listener for uncached measurements.
 
-For the quality candidate, configure:
+For the quality unit, configure:
 
 ```toml
 [endpoint]
@@ -404,17 +403,18 @@ parallel_slots = 1
 [translation]
 concurrency = 1
 max_output_tokens = 4096
+strict_token_budget = true
 ```
 
-Use the alias, total context, slots and concurrency from the chosen unit for either alternative. The service owns the sampler defaults unless `[inference.override]` is present. The profile caps requests at 8,192 context and 4,096 output tokens. Run `hymt tokenizer download` for [Tencent revision `769b1a2c`](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae). Exact budgeting requires the pinned tokenizer bytes and matching llama.cpp metadata for the advertised alias, candidate GGUF basename, supported build `b1-074f1f3`, chat template and EOS. Other compatible adapters can use conservative budgeting. `strict_token_budget = true` rejects a plan when exact evidence is missing.
+Use the alias, total context, slots and concurrency from the chosen unit for either alternative. The service owns sampler defaults unless `[inference.override]` is present. The profile caps requests at 8,192 context and 4,096 output tokens. CLI and Telegram automatically fetch the tokenizer from [Tencent revision `769b1a2c`](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae) when the Hy-MT3 tokenizer is missing. `hymt tokenizer download` can prefetch it. Exact budgeting requires the pinned tokenizer bytes and matching llama.cpp metadata for the advertised alias, GGUF basename, supported build `b1-074f1f3`, chat template and EOS. `strict_token_budget = true` rejects a plan when exact evidence is missing.
 
 Tencent's generation configuration lists `<|eos|>` (127960) and `<|extra_5|>` (127967) as stop tokens. The supplied units set `--override-kv tokenizer.ggml.eot_token_id=int:127967` at load time so llama.cpp recognizes both. Verify that forcing each token separately stops after one token. The GGUF files retain their published checksums. [Pinned generation configuration](https://huggingface.co/tencent/Hy-MT3-7B/blob/769b1a2c00af445807aa1b623a43f21549b9feae/generation_config.json)
 
 Keep the scoped alias and versioned model path tied to the verified file. They identify the expected artifact, and the server's metadata cannot detect a same-path, same-alias byte replacement. Rotate the service identity or explicitly invalidate the relevant caches before any such replacement. The legacy exec whole-output cache is bypassed for Hy-MT3 because those rows have no model identity.
 
-For rollback, keep the prior config and weights, stop the candidate, restart the original Hy-MT2 unit and restore the prior config. Restart long-lived clients such as the Telegram process when changing the startup-pinned profile. Use the [benchmark harness](benchmarks/README.md) to retain raw validation and comparison evidence.
+At cutover, restart the cache with a database dedicated to the new model alias. Keep the previous cache database and its guard file with the previous origin and configuration for rollback. Restart long-lived clients such as the Telegram process after changing the startup-pinned profile. To roll back, restore the previous model unit, client configuration and cache origin/database. Use the [benchmark harness](benchmarks/README.md) to retain raw validation and comparison evidence.
 
-## Remote Hy-MT2 over Tailscale
+## Legacy Hy-MT2 over Tailscale
 
 This repo includes two mutually exclusive sample systemd user services under [`services/`](services). `-c` is the service-wide context pool; `--parallel` divides it across concurrent requests:
 
@@ -435,14 +435,14 @@ Restrict direct cache access to trusted Tailnet callers, or place it behind the 
 
 `just install-inference-cache` copies the script and user unit to stable paths, reloads systemd, enables the cache for future logins, and starts it. Running the installer again restarts an active cache with the installed code. The supplied unit is host-specific: it listens on Tailscale `100.78.159.38:8402` and forwards to the model at `100.78.159.38:8401`.
 
-Ordinary compatible clients using the shared route cache automatically, without a hymt opt-in header. For hymt, set `[endpoint].url = "http://100.78.159.38:8402/v1"`, keep `backend = "llama_cpp"`, and set `[endpoint].model` to an actual ID or alias advertised by the upstream `/v1/models`. The example config's empty `model` omits that request field and cannot produce cache hits. Direct port `8401` deliberately bypasses the shared cache; browser clients should use the existing authenticating gateway. The generic CLI endpoint default is unchanged. Application caches default to off; the shared server cache is active after installation.
+Ordinary compatible clients using the shared route cache automatically, without a hymt opt-in header. For hymt, set `[endpoint].url = "http://100.78.159.38:8402/v1"`, keep `backend = "llama_cpp"`, and set `[endpoint].model` to an ID or alias advertised by the upstream `/v1/models`. Browser clients should use the existing authenticating gateway. Application caches default to off.
 
-Run `python3 "$HOME/.local/share/hymt/inference-cache.py" clear --database "$HOME/.local/state/hymt/inference-cache.sqlite3"` after replacing model bytes without changing the observed metadata; clear invalidates persisted entries and in-flight admission. Clear also removes retained planning evidence. When the cache HTTP service remains reachable, it can return exact populated JSON/SSE responses while the model backend is unavailable, including after a cache-service restart. Retained `/props` and `/v1/models` carry `X-Hymt-Planning: historical` and `X-Hymt-Observed-At`; the CLI uses those historical planning limits without claiming fresh verification. One bounded exact tokenization response preserves false-EOS request bias. Strict preflight continues to require live verification. Misses and explicit bypass still need the backend. Authentication rejection, malformed metadata, TLS verification errors, and local capacity/database failures never authorize replay. Origin/model changes invalidate old evidence. Each database has a private one-byte `.guard` file and permits one cache process. Interrupted identity probes or failed invalidation block historical replay until complete online recovery; keep the guard with its database. Explicit bypass remains transparent and does not observe cache identity. The cache remains independent of hymt's translation history; this does not make an unreachable cache service available offline.
+Run `python3 "$HOME/.local/share/hymt/inference-cache.py" clear --database "$active_database"` using the active unit's database path after replacing model bytes without changing the observed metadata; clear invalidates persisted entries and in-flight admission. Clear also removes retained planning evidence. When the cache HTTP service remains reachable, it can return exact populated JSON/SSE responses while the model backend is unavailable, including after a cache-service restart. Retained `/props` and `/v1/models` carry `X-Hymt-Planning: historical` and `X-Hymt-Observed-At`; the CLI uses those historical planning limits without claiming fresh verification. One bounded exact tokenization response preserves false-EOS request bias. Strict preflight continues to require live verification. Misses and explicit bypass still need the backend. Authentication rejection, malformed metadata, TLS verification errors, and local capacity/database failures never authorize replay. Origin/model changes invalidate old evidence. Each database has a private one-byte `.guard` file and permits one cache process. Interrupted identity probes or failed invalidation block historical replay until complete online recovery; keep the guard with its database. Explicit bypass remains transparent and does not observe cache identity. The cache remains independent of hymt's translation history; this does not make an unreachable cache service available offline.
 
 ## Architecture
 
 - `crates/hymt-core`: hot-reloadable TOML configuration, prompt templates, CJK language utilities, and input coverage/transport checks.
-- `crates/hymt-segment`: Hy-MT2 tokenizer integration plus hierarchical and Markdown-aware segmentation.
+- `crates/hymt-segment`: pinned Hy-MT tokenizer integration plus hierarchical and Markdown-aware segmentation.
 - `crates/hymt-client`: asynchronous OpenAI-compatible HTTP client, retry handling, concurrency limiting, and SSE streaming.
 - `crates/hymt-cache`: SQLite segment and exec caches, task history, recall, and ETA statistics.
 - `crates/hymt-translate`: translation orchestration, transport completion retries, batch/document workflows, and translated docs.
