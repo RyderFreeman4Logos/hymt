@@ -41,7 +41,7 @@ just install-no-telegram
 
 ## 配置端点
 
-首次使用时，`hymt` 会生成 `~/.config/hymt/config.toml`，默认连接 `127.0.0.1:8401` 上的 Hy-MT3 质量服务。随附的 systemd 单元监听配置中的 Tailnet 地址。可以连接该地址，或使用下方的共享缓存地址。
+首次使用时，`hymt` 会生成 `~/.config/hymt/config.toml`，默认连接 `127.0.0.1:8401` 上的 Hy-MT3 质量服务。随附的 systemd 单元监听配置中的 Tailnet 地址。通过共享缓存访问时，可参考 [Hy-MT3 质量模式模板](config.hy-mt3.example.toml)。已有配置时请合并模板字段，保留原有地址、密钥和其他偏好。
 
 ```toml
 [endpoint]
@@ -54,9 +54,9 @@ backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
 # `llama-server -c` is the service-wide allocation. The quality unit reserves
-# 8,192 tokens for its single slot.
-total_context = 8192
-parallel_slots = 1
+# 8,192 tokens for each of its two slots.
+total_context = 16384
+parallel_slots = 2
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -64,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 1
+concurrency = 2
 stream = true
 config_version = 1
 timeout = 600
@@ -368,17 +368,17 @@ hymt telegram --regenerate-claim-password
 
 ## 部署 Hy-MT3 7B
 
-[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。默认部署为 Q6_K，保留一个 8,192 token 的请求槽。
+[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。默认部署为 Q6_K，提供两个请求槽，每槽 8,192 token。
 
 | 单元 | 量化 | KV 缓存 | 总上下文 | 槽数 | 单槽上下文 |
 |---|---|---|---:|---:|---:|
-| `hy-mt3-quality.service` | Q6_K | q8_0 | 8,192 | 1 | 8,192 |
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 
 按[英文安装说明及 SHA-256 表](README.md#hy-mt3-7b-deployment)获取固定版本的权重并校验，使用该说明中的固定 llama.cpp CUDA 构建。`just install-hy-mt3-services` 安装单元并重新加载 systemd。启动 `hy-mt3-quality.service`，确认健康后启用开机启动，并禁用旧模型的启动单元。如果缓存入口已占用 8401，用 systemd drop-in 让模型监听回环地址，例如 `127.0.0.1:8404`，并让缓存代理使用该上游。
 
-在 `[endpoint]` 中设置 `profile = "hy_mt3_7b"`、`backend = "llama_cpp"` 和 `model = "hy-mt3-7b-q6_k-90aa8361"`。质量模式的 `[backend].total_context` 为 8192，`[backend].parallel_slots` 和 `[translation].concurrency` 为 1，`[translation].max_output_tokens` 为 4096。其他量化模式使用各自单元的别名、总上下文和槽数。
+质量模式使用[客户端 TOML 模板](config.hy-mt3.example.toml)和[服务端单元](services/hy-mt3-quality.service)。服务端默认温度为 `0.7`，top-k 为 `20`，top-p 为 `0.6`，重复惩罚为 `1.05`。请求未指定输出上限时，默认最多生成 `4096` token。移除客户端重复的采样设置即可继承服务端默认值。其他量化模式使用各自单元的别名、总上下文和槽数。[腾讯 Hy-MT3 7B 官方建议](https://huggingface.co/tencent/Hy-MT3-7B/blob/main/README_CN.md#推理和部署)
 
 CLI 和 Telegram 缺少 Hy-MT3 分词器时，会自动下载[腾讯固定版本](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae)。也可以用 `hymt tokenizer download` 提前下载。精确预算要求匹配固定分词器、服务别名、GGUF 文件名、llama.cpp 构建 `b1-074f1f3`、聊天模板和 EOS。`strict_token_budget = true` 会拒绝近似预算。
 

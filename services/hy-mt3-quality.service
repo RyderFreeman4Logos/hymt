@@ -1,5 +1,5 @@
 [Unit]
-Description=Hy-MT3-7B Translation (quality, Q6_K, 1 slot, q8_0 KV)
+Description=Hy-MT3-7B Translation (quality, Q6_K, 2 slots, q8_0 KV)
 After=network.target hy-mt2-quality.service hy-mt2-throughput.service
 Conflicts=hy-mt2-quality.service hy-mt2-throughput.service hy-mt3-balanced.service hy-mt3-throughput.service
 ConditionFileIsExecutable=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin/llama-server
@@ -13,7 +13,7 @@ ExecStart=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c7
   --override-kv tokenizer.ggml.eot_token_id=int:127967 \
   --jinja -ngl 99 -fit off -fa on \
   -ctk q8_0 -ctv q8_0 \
-  -c 8192 --parallel 1 --no-kv-unified \
+  -c 16384 --parallel 2 --no-kv-unified \
   --no-context-shift --n-predict 4096 -cb -ub 256 \
   --temp 0.7 --top-k 20 --top-p 0.6 \
   --repeat-penalty 1.05 --min-p 0 --repeat-last-n 64 \
