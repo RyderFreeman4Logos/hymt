@@ -115,13 +115,13 @@ divergence_threshold = 2.0
 
 | 后端 | 支持的覆盖字段 | 后端特定的线路行为 |
 |---|---|---|
-| `llama_cpp` | `temperature`,你应该只输出中文。 `top_p`,你应该只输出中文。 `top_k`,你应该只输出中文。 `repetition_penalty`,你应该只输出中文。 `min_p`,你应该只输出中文。 `repeat_last_n` | `repetition_penalty` 被发送为 `repeat_penalty`；已禁用 `top_k` 和 `repeat_last_n` 被发送为 `0`. |
-| `vllm` | `temperature`,你应该只输出中文。 `top_p`,你应该只输出中文。 `top_k`,你应该只输出中文。 `repetition_penalty`,你应该只输出中文。 `min_p` | `repetition_penalty` 被发送为 `repetition_penalty`；已禁用 `top_k` 被发送为 `-1`. `repeat_last_n` 被拒绝。 |
-| `openai_compatible` | `temperature`,你应该只输出中文。 `top_p` | 仅发送常见的聊天补全字段；所有非标准的显式覆盖值都会被拒绝，而不会被猜测。 |
+| `llama_cpp` | `temperature`, `top_p`, `top_k`, `repetition_penalty`, `min_p`, `repeat_last_n` | 以 `repeat_penalty` 发送 `repetition_penalty`。禁用 `top_k` 或 `repeat_last_n` 时发送 `0`。 |
+| `vllm` | `temperature`, `top_p`, `top_k`, `repetition_penalty`, `min_p` | 以 `repetition_penalty` 发送重复惩罚值。禁用 `top_k` 时发送 `-1`。拒绝 `repeat_last_n`。 |
+| `openai_compatible` | `temperature`, `top_p` | 只发送通用聊天补全字段。拒绝非标准字段的显式覆盖值。 |
 
 若省略了`[inference.override]`键，其值始终为`Setting::ServerDefault`，因此该键不会出现在JSON请求中，服务会使用自身配置的默认值。所有Hy-MT2配置文件也是如此：配置文件中的采样值仅作为服务部署的参考，绝不会自动被注入到请求数据中。只有当客户端需要刻意替换服务默认值时，才应设置数值型覆盖值；“disabled”和数值属于语义配置状态，适配器会选择文档中规定的值，而不会随意将`0`和`-1`进行转换。明确的覆盖值会被包含在诊断信息以及推理/缓存指纹中。直接位于`[inference]`下的旧版标量采样值在某个版本中仍可视为明确覆盖值，但会触发启动迁移警告；建议将其移至`[inference.override]`下。验证错误会指出相应的语义值，并说明何时不存在后端对应的数值表示形式。流式请求与非流式请求均遵循相同的适配器策略。
 
-上述支持的扩展名仅限于文档中记载的llama.cpp服务器控制参数以及vLLM OpenAI服务器采样参数：[llama.cpp服务器API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)和[vLLM OpenAI兼容服务器](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/)。旧的 `[inference].backend` 键将被忽略，请将其移至 `[endpoint].backend`。
+上述支持的扩展名仅限于文档中记载的llama.cpp服务器控制参数以及vLLM OpenAI服务器采样参数：[llama.cpp服务器API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)和[vLLM OpenAI兼容服务器](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/)。旧的 `[inference].backend` 键会被拒绝，请改用 `[endpoint].backend`。
 
 ### 运行时后端预检与检查
 
@@ -131,7 +131,7 @@ divergence_threshold = 2.0
 
 运行 `hymt backend inspect` 可以将配置值与服务解析后的值并列显示。该命令不会输出 API 密钥、端点凭证或请求头信息。警告信息会指出上下文/模型/配置文件不匹配、服务采样器状态异常，以及 llama.cpp/vLLM 的重复惩罚机制相关密钥不匹配的问题。
 
-正常的预检机制为“失败即终止”模式：它会发出警告，将推理指纹/缓存标识标记为未验证状态，并设置较为严格的上下文/输出限制。若无法验证身份或发现重大差异，在进行分段缓存查询或模型调用之前，可通过设置`[translation].strict_backend_preflight = true`来拒绝执行相关操作。运行时状态会以TTL机制缓存60秒，当端点/后端/配置发生变化时会被刷新；新的服务身份将会取代原有的已解析状态和指纹。
+默认情况下，后端预检失败时会发出警告并继续执行，将推理指纹和缓存标识标为未验证，并使用保守的上下文和输出限制进行规划。设置 `[translation].strict_backend_preflight = true` 后，如果无法验证服务身份或发现重要配置不匹配，翻译会在查询分段缓存或调用模型之前终止。运行时状态缓存 60 秒，端点、后端或配置发生变化时会刷新。服务身份变化后会更新已解析的状态和指纹。
 
 ## 模型简介（`[endpoint].profile`)
 
