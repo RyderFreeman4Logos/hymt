@@ -1,5 +1,7 @@
-use super::{DocumentLanguagePlan, SectionKind, Segmenter};
+use super::{DocumentLanguagePlan, FinalRequestBudgetOptions, SectionKind, Segmenter};
+use anyhow::Result;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 // Keep parser-resolved identity separate from the translated display label.
@@ -205,14 +207,15 @@ fn literal_numeric_citation_ranges(text: &str) -> Vec<Range<usize>> {
     citations
 }
 
-/// Keep oversized atomic Markdown blocks out of model input while preserving
-/// translatable text around them as independently segmentable sections.
+/// Split source-owned Markdown syntax from translatable prose. A whole-paragraph
+/// request may also keep its syntax source-owned if the prose remains one request.
 pub(super) fn split_oversized_protected_blocks(
     doc_plan: &mut DocumentLanguagePlan,
     segmenter: &Segmenter,
     max_tokens: usize,
-    coherent_sections: &std::collections::BTreeSet<usize>,
-) {
+    coherent_sections: &mut BTreeSet<usize>,
+    wrapped_body_budget: Option<&FinalRequestBudgetOptions<'_>>,
+) -> Result<()> {
     let original: String = doc_plan
         .sections
         .iter()
@@ -239,14 +242,27 @@ pub(super) fn split_oversized_protected_blocks(
         offset += section.text.len();
         let structural_ranges =
             clipped_ranges(&structural_ranges, &mut structural_cursor, start..offset);
-        if section.kind != SectionKind::Paragraph
-            || !section.should_translate
-            || section
-                .paragraph_index
-                .is_some_and(|owner| coherent_sections.contains(&owner))
-        {
+        if section.kind != SectionKind::Paragraph || !section.should_translate {
             split_sections.push(section);
             continue;
+        }
+        if let Some(owner) = section
+            .paragraph_index
+            .filter(|owner| coherent_sections.contains(owner))
+        {
+            let body_and_budget = wrapped_body_budget.and_then(|budget| {
+                let body = wrapped_literal_body(&section.text, &structural_ranges)?;
+                (segmenter.count_tokens(body) <= max_tokens).then_some((body, budget))
+            });
+            let fits = match body_and_budget {
+                Some((body, budget)) => budget.fits_request(body)?,
+                None => false,
+            };
+            if !fits {
+                split_sections.push(section);
+                continue;
+            }
+            coherent_sections.remove(&owner);
         }
 
         let oversized_ranges: Vec<_> = protected_markdown_block_ranges(&section.text)
@@ -293,6 +309,67 @@ pub(super) fn split_oversized_protected_blocks(
         }
     }
     doc_plan.sections = split_sections;
+    Ok(())
+}
+
+/// Find the sole literal text leaf when the full document protects exactly its flanks.
+fn wrapped_literal_body<'a>(source: &'a str, protected: &[Range<usize>]) -> Option<&'a str> {
+    let [left, right] = protected else {
+        return None;
+    };
+    if left.start != 0 || right.end != source.len() {
+        return None;
+    }
+    let mut events = Parser::new(source).into_offset_iter().peekable();
+    if !matches!(events.next(), Some((Event::Start(Tag::Paragraph), _))) {
+        return None;
+    }
+    let mut wrappers = 0;
+    while matches!(
+        events.peek(),
+        Some((
+            Event::Start(
+                Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Link {
+                        link_type: LinkType::Inline,
+                        ..
+                    }
+            ),
+            _
+        ))
+    ) {
+        events.next();
+        wrappers += 1;
+    }
+    let (Event::Text(parsed), range) = events.next()? else {
+        return None;
+    };
+    let literal = source.get(range.clone())?;
+    if wrappers == 0
+        || literal != parsed.as_ref()
+        || left.end != range.start + literal.len() - literal.trim_start().len()
+        || right.start != range.start + literal.trim_end().len()
+    {
+        return None;
+    }
+    for _ in 0..wrappers {
+        if !matches!(
+            events.next(),
+            Some((
+                Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link),
+                _
+            ))
+        ) {
+            return None;
+        }
+    }
+    if matches!(events.next(), Some((Event::End(TagEnd::Paragraph), _))) && events.next().is_none()
+    {
+        source.get(left.end..right.start)
+    } else {
+        None
+    }
 }
 
 pub(super) fn protected_markdown_block_ranges(text: &str) -> Vec<std::ops::Range<usize>> {

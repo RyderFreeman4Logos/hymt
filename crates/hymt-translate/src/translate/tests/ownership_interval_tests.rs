@@ -19,6 +19,82 @@ fn counted<T>(run: impl FnOnce() -> T) -> (T, [usize; 4]) {
     (result, VISITS.with(Cell::get))
 }
 
+#[test]
+fn sole_wrapped_markdown_body_uses_owned_flanks() {
+    const LINK: &str = "[Read the prior report before the next review.](/docs/prior-report)\n";
+    const STRONG: &str = "**Restart the server only after the backup finishes.**\n";
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let segmenter = fallback_segmenter();
+    let opts = PromptOpts {
+        document_translation_policy: Some(DocumentTranslationPolicy::TranslateAll),
+        ..PromptOpts::default()
+    };
+    let plan = |source: &str| {
+        plan_translation(
+            source,
+            "zh",
+            &config,
+            &segmenter,
+            &TemplateType::Default,
+            &opts,
+        )
+        .unwrap()
+    };
+
+    for source in [
+        "Read [the prior report](/post/prior-report) before **the next review**.\n",
+        "[Read `tool --help` before deploying.](/docs/tools)\n",
+        "**Read https://example.test before continuing.**\n",
+    ] {
+        let planned = plan(source);
+        assert_eq!(planned.segments, [source]);
+        assert_eq!(planned.reconstruct(&planned.segments), source);
+    }
+
+    let html = format!("<script>\n\n{STRONG}\n</script>\n");
+    let planned = plan(&html);
+    assert_eq!(planned.segments, [STRONG]);
+    assert_eq!(planned.reconstruct(&planned.segments), html);
+
+    let fenced = format!("```markdown\n{STRONG}```\n");
+    let planned = plan(&fenced);
+    assert!(planned.segments.is_empty());
+    assert_eq!(planned.reconstruct(&planned.segments), fenced);
+
+    for (source, body, reply, expected) in [
+        (
+            LINK,
+            "Read the prior report before the next review.",
+            "在下一次评审之前阅读先前的报告。",
+            "[在下一次评审之前阅读先前的报告。](/docs/prior-report)\n",
+        ),
+        (
+            STRONG,
+            "Restart the server only after the backup finishes.",
+            "仅在备份完成后重启服务器。",
+            "**仅在备份完成后重启服务器。**\n",
+        ),
+        (
+            "[**Do not deploy the patch unless the review is complete.**](/docs/change-control \"Change control\")\n",
+            "Do not deploy the patch unless the review is complete.",
+            "除非审查已完成，否则不要部署该补丁。",
+            "[**除非审查已完成，否则不要部署该补丁。**](/docs/change-control \"Change control\")\n",
+        ),
+    ] {
+        let planned = plan(source);
+        assert_eq!(planned.segments, [body], "{source:?}");
+        assert_eq!(planned.reconstruct(&planned.segments), source);
+        let output = planned.reconstruct(&[reply.to_owned()]);
+        assert_eq!(output, expected);
+        assert_eq!(markdown_structure(&output), markdown_structure(source));
+    }
+
+    assert_eq!(
+        plan(LINK).reconstruct(&["译文](/other) ".to_owned()]),
+        "[译文](/other) ](/docs/prior-report)\n"
+    );
+}
+
 async fn translated_source(source: &str) -> (String, Vec<String>) {
     let segmenter = fallback_segmenter();
     let planning_config = leaf_fixture_config(&make_stream_config("http://127.0.0.1:9/v1"), source);
