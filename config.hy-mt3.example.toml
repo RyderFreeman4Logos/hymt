@@ -7,11 +7,11 @@ profile = "hy_mt3_7b"
 backend = "llama_cpp"
 
 [backend]
-total_context = 16384
-parallel_slots = 2 # 8192 tokens per slot.
+total_context = 24576
+parallel_slots = 3 # 8192 tokens per slot.
 
 [translation]
-concurrency = 2
+concurrency = 3
 max_output_tokens = 4096
 strict_token_budget = true
 
