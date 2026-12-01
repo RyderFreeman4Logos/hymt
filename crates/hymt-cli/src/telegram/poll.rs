@@ -12,6 +12,7 @@ use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
+use hymt_translate::doc_translate::target_lang_path_suffix;
 use hymt_translate::{
     translate_text, translate_text_stream_if_segments, StreamEvent, TranslationCtx,
 };
@@ -27,6 +28,7 @@ use super::logic::{
 const API_BASE: &str = "https://api.telegram.org";
 const LONG_POLL_TIMEOUT_SECS: u64 = 25;
 const TELEGRAM_INLINE_LIMIT: usize = 4096;
+const MAX_DOCUMENT_FILENAME_BYTES: usize = 255;
 const DOCUMENT_TOO_LARGE: &str = "document exceeds configured size";
 const UNSUPPORTED_DOCUMENT_TEXT: &str =
     "Please send a .txt or .md document (or a text/plain or text/markdown file).";
@@ -698,7 +700,7 @@ where
                     if outcome.is_completeness_degraded() {
                         outcome.report_completeness_degraded();
                     }
-                    Ok(outcome.text)
+                    Ok((outcome.text, target_lang))
                 },
             )
             .await;
@@ -755,7 +757,7 @@ async fn process_document_message<A, F, Fut>(
 where
     A: TelegramDocumentApi,
     F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<String>>,
+    Fut: Future<Output = Result<(String, String)>>,
 {
     if !accept_documents {
         return Ok(());
@@ -786,13 +788,21 @@ where
             return Ok(());
         }
     };
-    let translated = translate_after_chat_action(api, chat_id, CHAT_ACTION_UPLOAD_DOCUMENT, || {
-        translate(source)
-    })
-    .await?;
+    let (translated, target_lang) =
+        translate_after_chat_action(api, chat_id, CHAT_ACTION_UPLOAD_DOCUMENT, || {
+            translate(source)
+        })
+        .await?;
     if should_send_document(&translated) {
-        api.send_document(chat_id, &document.file_name, &translated)
-            .await
+        let (stem, extension) = document
+            .file_name
+            .rsplit_once('.')
+            .context("translated document basename has no extension")?;
+        let suffix = target_lang_path_suffix(&target_lang)?;
+        let stem_budget = MAX_DOCUMENT_FILENAME_BYTES - suffix.len() - extension.len() - 2;
+        let stem = &stem[..stem.floor_char_boundary(stem_budget)];
+        let file_name = format!("{stem}.{suffix}.{extension}");
+        api.send_document(chat_id, &file_name, &translated).await
     } else {
         api.send_message(chat_id, &translated).await.map(|_| ())
     }
@@ -1635,7 +1645,7 @@ mod tests {
             1024,
             |source| {
                 api.record_translation(&source);
-                std::future::ready(Ok("x".repeat(TELEGRAM_INLINE_LIMIT)))
+                std::future::ready(Ok(("x".repeat(TELEGRAM_INLINE_LIMIT), "zh".into())))
             },
         )
         .await
@@ -1648,7 +1658,7 @@ mod tests {
                 DocumentCall::ChatAction("upload_document".into()),
                 DocumentCall::Translate("English source".into()),
                 DocumentCall::Upload {
-                    file_name: "source.md".into(),
+                    file_name: "source.zh-cn.md".into(),
                     text: "x".repeat(TELEGRAM_INLINE_LIMIT),
                 },
             ]
@@ -1669,7 +1679,7 @@ mod tests {
             true,
             &document,
             1024,
-            |_| std::future::ready(Ok(String::new())),
+            |_| std::future::ready(Ok((String::new(), "zh".into()))),
         )
         .await
         .unwrap();

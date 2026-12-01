@@ -135,7 +135,7 @@ impl FakeBot {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(kind, _)| kind == "message" || kind == "document")
+            .filter(|(kind, _)| kind == "message" || kind.starts_with("document:"))
             .cloned()
             .collect()
     }
@@ -167,16 +167,15 @@ impl TelegramDocumentApi for FakeBot {
         Ok(self.bytes.as_ref().clone())
     }
     async fn send_document(&self, _: i64, name: &str, text: &str) -> anyhow::Result<()> {
-        assert!(name == "source.md" || name == "source.txt");
         self.calls
             .lock()
             .unwrap()
-            .push(("document".into(), text.into()));
+            .push((format!("document:{name}"), text.into()));
         Ok(())
     }
 }
 
-async fn bot(home: &Path, source: &str, filename: &str) -> (anyhow::Result<()>, FakeBot) {
+async fn bot(home: &Path, source: &str, filename: Option<&str>) -> (anyhow::Result<()>, FakeBot) {
     let config = HotConfig::from_path(home.join(".config/hymt/config.toml")).unwrap();
     let client = TranslationClient::new(config.clone()).unwrap();
     let segmenter = hymt_segment::create_segmenter(config.model_profile().unwrap()).unwrap();
@@ -184,7 +183,8 @@ async fn bot(home: &Path, source: &str, filename: &str) -> (anyhow::Result<()>, 
     let api = FakeBot::new(source);
     let update: Update = serde_json::from_value(json!({
         "update_id": 1, "message": {"chat": {"id": 42, "type": "private"},
-        "document": {"file_id": "fixture-id", "file_name": filename, "file_size": source.len()}}
+        "document": {"file_id": "fixture-id", "file_name": filename,
+        "mime_type": filename.is_none().then_some("text/markdown"), "file_size": source.len()}}
     }))
     .unwrap();
     let result = handle_update(&config, &api, &client, &segmenter, &history, false, update).await;
@@ -432,7 +432,7 @@ async fn cli_and_telegram_document_share_requests_cache_and_output() {
         let home = fixture.configure();
         let (bot_result, bot_api, file_output, bodies);
         if bot_first {
-            (bot_result, bot_api) = bot(&home, SOURCE, "source.md").await;
+            (bot_result, bot_api) = bot(&home, SOURCE, Some("source.md")).await;
             assert!(bot_result.is_ok(), "{bot_result:?}");
             bodies = request_batch(&fixture, 0);
             file_output = cli(&home, SOURCE, true);
@@ -450,7 +450,7 @@ async fn cli_and_telegram_document_share_requests_cache_and_output() {
                 String::from_utf8_lossy(&file_output.stderr)
             );
             bodies = request_batch(&fixture, 0);
-            (bot_result, bot_api) = bot(&home, SOURCE, "source.txt").await;
+            (bot_result, bot_api) = bot(&home, SOURCE, Some("source.txt")).await;
             assert!(bot_result.is_ok(), "{bot_result:?}");
             assert_eq!(request_batch(&fixture, 2), bodies);
         }
@@ -521,7 +521,7 @@ async fn cli_and_telegram_document_share_requests_cache_and_output() {
 async fn telegram_upload_and_runtime_failure_follow_real_handler() {
     let fixture = Fixture::new();
     let home = fixture.configure();
-    let (result, api) = bot(&home, LONG_SOURCE, "source.md").await;
+    let (result, api) = bot(&home, LONG_SOURCE, Some("folder/原稿.TXT")).await;
     assert!(result.is_ok(), "{result:?}");
     let requests = fixture.records("requests.jsonl");
     assert_eq!(requests.len(), 1);
@@ -533,16 +533,39 @@ async fn telegram_upload_and_runtime_failure_follow_real_handler() {
         String::from_utf8_lossy(&cli_output.stderr)
     );
     let file = std::fs::read(home.join("output.md")).unwrap();
-    assert_eq!(
-        api.replies(),
-        vec![("document".into(), String::from_utf8(file).unwrap())]
-    );
+    let replies = api.replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, "document:原稿.zh-cn.TXT");
+    assert_eq!(replies[0].1.as_bytes(), file);
+
+    let long_ascii = format!("{}.md", "x".repeat(252));
+    let long_unicode = format!("{}xy.TXT", "雨".repeat(83));
+    for (name, expected) in [
+        (None, "translated.zh-cn.md".into()),
+        (
+            Some(long_ascii.as_str()),
+            format!("{}.zh-cn.md", "x".repeat(246)),
+        ),
+        (
+            Some(long_unicode.as_str()),
+            format!("{}.zh-cn.TXT", "雨".repeat(81)),
+        ),
+    ] {
+        let (result, api) = bot(&home, LONG_SOURCE, name).await;
+        assert!(result.is_ok(), "{result:?}");
+        let replies = api.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, format!("document:{expected}"));
+        assert_eq!(replies[0].1.as_bytes(), file);
+    }
     let requests = fixture.records("requests.jsonl");
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["cache"], "HIT");
-    assert_eq!(requests[0]["body"], requests[1]["body"]);
+    assert_eq!(requests.len(), 5);
+    for request in &requests[1..] {
+        assert_eq!(request["cache"], "HIT");
+        assert_eq!(request["body"], requests[0]["body"]);
+    }
     assert_eq!(fixture.records("upstream.jsonl").len(), 1);
-    let (result, api) = bot(&home, ERROR_SOURCE, "source.txt").await;
+    let (result, api) = bot(&home, ERROR_SOURCE, Some("source.txt")).await;
     assert!(result.is_err());
     assert!(api.replies().is_empty());
     let cli_error = cli(&home, ERROR_SOURCE, false);
