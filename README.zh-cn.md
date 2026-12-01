@@ -54,9 +54,9 @@ backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
 # `llama-server -c` is the service-wide allocation. The quality unit reserves
-# 8,192 tokens for each of its two slots.
-total_context = 16384
-parallel_slots = 2
+# 8,192 tokens for each of its three slots.
+total_context = 24576
+parallel_slots = 3
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -64,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 2
+concurrency = 3
 stream = true
 config_version = 1
 timeout = 600
@@ -368,11 +368,11 @@ hymt telegram --regenerate-claim-password
 
 ## 部署 Hy-MT3 7B
 
-[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。默认部署为 Q6_K，提供两个请求槽，每槽 8,192 token。
+[systemd 用户单元](services/)使用 Xylolabs 发布的腾讯原版 Hy-MT3 7B 量化权重，采用 Apache-2.0 许可。默认部署为 Q6_K，提供三个请求槽，每槽 8,192 token，逻辑 batch 为 2048，物理 batch 为 128。
 
 | 单元 | 量化 | KV 缓存 | 总上下文 | 槽数 | 单槽上下文 |
 |---|---|---|---:|---:|---:|
-| `hy-mt3-quality.service` | Q6_K | q8_0 | 16,384 | 2 | 8,192 |
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 24,576 | 3 | 8,192 |
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 

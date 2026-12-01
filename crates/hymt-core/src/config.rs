@@ -29,14 +29,14 @@ backend = "llama_cpp"
 [backend]
 # `total_context` is the server-wide allocation (`llama-server -c`), while
 # `per_request_context` is the guaranteed context for one request slot.
-total_context = 16384
-parallel_slots = 2
+total_context = 24576
+parallel_slots = 3
 # Set per_request_context explicitly only when the backend guarantees a lower
 # per-slot limit. When omitted, hymt derives total_context / parallel_slots.
 
 [translation]
 max_output_tokens = 4096
-concurrency = 2
+concurrency = 3
 stream = true
 config_version = 1
 timeout = 600
@@ -1836,11 +1836,11 @@ mod tests {
         assert_eq!(cfg.endpoint_url(), "http://127.0.0.1:8401/v1");
         assert_eq!(cfg.model(), "hy-mt3-7b-q6_k-90aa8361");
         assert_eq!(cfg.model_profile().unwrap(), ModelProfile::HyMt3_7b);
-        assert_eq!(cfg.total_context(), 16_384);
-        assert_eq!(cfg.parallel_slots(), 2);
+        assert_eq!(cfg.total_context(), 24_576);
+        assert_eq!(cfg.parallel_slots(), 3);
         assert_eq!(cfg.per_request_context(), 8_192);
         assert!(!cfg.uses_legacy_context_window());
-        assert_eq!(cfg.concurrency(), 2);
+        assert_eq!(cfg.concurrency(), 3);
         assert_eq!(cfg.primary_lang(), "zh");
         assert_eq!(cfg.secondary_lang(), "en");
         assert!(cfg.stream());
@@ -2009,12 +2009,12 @@ mod tests {
         );
 
         let adjusted = defaults
-            .replace("total_context = 16384", "total_context = 12288")
-            .replace("parallel_slots = 2", "parallel_slots = 3");
+            .replace("total_context = 24576", "total_context = 12288")
+            .replace("parallel_slots = 3", "parallel_slots = 2");
         fs::write(&path, adjusted).unwrap();
 
         let cfg = HotConfig::from_path(&path).unwrap();
-        assert_eq!(cfg.per_request_context(), 4_096);
+        assert_eq!(cfg.per_request_context(), 6_144);
     }
 
     #[test]

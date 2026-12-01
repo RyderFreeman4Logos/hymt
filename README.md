@@ -54,9 +54,9 @@ backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
 # `llama-server -c` is the service-wide allocation. The quality unit reserves
-# 8,192 tokens for each of its two slots.
-total_context = 16384
-parallel_slots = 2
+# 8,192 tokens for each of its three slots.
+total_context = 24576
+parallel_slots = 3
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -64,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 2
+concurrency = 3
 stream = true
 config_version = 1
 timeout = 600
@@ -367,11 +367,11 @@ That makes it easier to track regressions in server settings, concurrency, or pr
 
 ## Hy-MT3 7B deployment
 
-These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. The default deployment is Q6_K with two 8,192-token slots.
+These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. The default deployment is Q6_K with three 8,192-token slots, a logical batch of 2048 and a physical batch of 128.
 
 | Unit | GGUF | KV cache | Total context | Slots | Per slot |
 |---|---|---|---:|---:|---:|
-| `hy-mt3-quality.service` | Q6_K | q8_0 | 16,384 | 2 | 8,192 |
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 24,576 | 3 | 8,192 |
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 
