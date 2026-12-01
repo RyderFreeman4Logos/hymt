@@ -297,7 +297,7 @@ hymt batch docs -l zh --output-dir translated-docs
 批量预览报告：
 
 - 已选择与已跳过文件
-- 每个文件的缓存状态： `full`,你应该只输出中文。 `partial`，或 `none`
+- 每个文件的缓存状态为 `full`、`partial` 或 `none`
 - 缓存的分段计数
 - 每份文件的预计处理时间
 - 预计总到达时间
@@ -443,7 +443,7 @@ just pre-push-gate head
 
 独立审查员必须对整个`main...HEAD`范围进行最彻底的审查，确认检查前后代码状态均无问题，并在上述私有SSD根目录下（目录权限为`0700`，普通非符号链接文件权限为`0600`）撰写正式的报告和记录。源代码的创建者不得自行给出“通过”结论，也不得复制伪造的测试用例证据。通过推送操作，应将代码状态固定在被审查的HEAD版本上。关卡生成器会编写真实的关卡记录，该记录并非基于此示例生成。
 
-以下JSON为字段布局示意图，并非可使用的收据。真实收据恰好包含这13个字段，没有多余或重复项。请使用实际内容。 `git symbolic-ref --short HEAD`,你应该只输出中文。 `git rev-parse HEAD`,你应该只输出中文。 `git rev-parse 'HEAD^{tree}'`，和 `git merge-base main HEAD` 价值观； `outgoing_oid` 是同一个HEAD。 `report_sha256` 是实际报告字节的SHA256值，例如来自 `sha256sum -- "$report"`. 这个 `command` 字段显示的是确切的元数据字面值，而非生成收据的命令。
+以下JSON为字段布局示意图，并非可使用的收据。真实收据恰好包含这13个字段，没有多余或重复项。请使用 `git symbolic-ref --short HEAD`、`git rev-parse HEAD`、`git rev-parse 'HEAD^{tree}'` 和 `git merge-base main HEAD` 的实际输出。`outgoing_oid` 使用同一个 HEAD。`report_sha256` 是实际报告字节的 SHA256 值，例如可用 `sha256sum -- "$report"` 计算。`command` 字段使用示例中的固定元数据值，而非生成收据的命令。
 
 ```json
 {
