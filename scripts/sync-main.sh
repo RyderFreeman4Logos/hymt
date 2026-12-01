@@ -28,12 +28,13 @@ has_revision() {
 prepare_build_storage() {
     [[ ! -v CARGO_TARGET_DIR && ! -v CARGO_BUILD_TARGET_DIR ]] ||
         fail "Cargo target overrides are not supported"
-    local mirror parent mode
+    local mirror ssd_device parent mode
     mirror="/ssd/mirror-rootfs$(pwd -L)/target"
-    if [[ -d ${mirror%/*} ]]; then
-        [[ -L target && $(readlink target) == "$mirror" && -d target ]] ||
-            fail "the managed target link must point to $mirror"
-    fi
+    [[ -L target && $(readlink target) == "$mirror" && -d target ]] ||
+        fail "the managed target link must point to $mirror"
+    mountpoint -q /mnt/ssd || fail "the SSD must be mounted at /mnt/ssd"
+    ssd_device=$(stat -c %d -- /mnt/ssd)
+    [[ $(stat -Lc %d -- target) == "$ssd_device" ]] || fail "the managed target must reside on the SSD"
 
     stage_parent=$(realpath -e -- "$HOME/tmp") || fail "cannot resolve $HOME/tmp"
     [[ -d $stage_parent && -O $stage_parent && $(stat -c %a -- "$stage_parent") == 700 ]] ||
@@ -41,10 +42,8 @@ prepare_build_storage() {
     case "$stage_parent/" in
         /tmp/*|/var/tmp/*) fail "$HOME/tmp must not point to a system temporary directory" ;;
     esac
-    if [[ -d /mnt/ssd ]]; then
-        [[ $(stat -c %d -- "$stage_parent") == "$(stat -c %d -- /mnt/ssd)" ]] ||
-            fail "$HOME/tmp must reside on the SSD"
-    fi
+    [[ $(stat -c %d -- "$stage_parent") == "$ssd_device" ]] ||
+        fail "$HOME/tmp must reside on the SSD"
     parent=$stage_parent
     while [[ -n $parent ]]; do
         mode=$(stat -c %a -- "$parent")

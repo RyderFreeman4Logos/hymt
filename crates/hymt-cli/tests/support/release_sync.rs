@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use super::{source_root, Fixture};
@@ -29,6 +29,7 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     for file in ["justfile", "scripts/sync-main.sh"] {
         fs::copy(source_root().join(file), fixture.repo.join(file)).unwrap();
     }
+    fs::write(fixture.repo.join(".git/info/exclude"), "/target\n").unwrap();
     fixture
         .git(&["add", "justfile", "scripts/sync-main.sh"])
         .await;
@@ -63,7 +64,7 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     let stage_parent = fixture.root.join("private-stage");
     fs::create_dir(&stage_parent).unwrap();
     fs::set_permissions(&stage_parent, fs::Permissions::from_mode(0o700)).unwrap();
-    std::os::unix::fs::symlink(&stage_parent, home.join("tmp")).unwrap();
+    symlink(&stage_parent, home.join("tmp")).unwrap();
     let old = "#!/usr/bin/env bash\nprintf 'hymt 0.1.0 (git old)\\n'\n";
     executable(&installed, old);
     let bin = fixture.root.join("bin");
@@ -73,13 +74,25 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
         &bin.join("uv"),
         "#!/usr/bin/env bash\ntouch \"$CAPTURE.uv\"\n",
     );
+    // The test uses the real SSD but cannot create its own mirrored checkout there.
+    executable(
+        &bin.join("readlink"),
+        "#!/usr/bin/env bash\nset -eu\n[[ $1 == target && $(/usr/bin/readlink target) == \"$FIXTURE_TARGET\" ]]\nprintf '/ssd/mirror-rootfs%s/target\\n' \"$(pwd -L)\"\n",
+    );
+    executable(
+        &bin.join("mountpoint"),
+        "#!/usr/bin/env bash\nset -eu\n[[ $INSTALL_MODE != unmounted ]]\nexec /usr/bin/mountpoint \"$@\"\n",
+    );
     let capture = fixture.root.join("cargo-args");
+    let target = fixture.root.join("cargo-target");
+    fs::create_dir(&target).unwrap();
     let path = format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display());
     let sync = |mode| {
         let mut command = fixture.command("/usr/local/bin/just");
         command.args(["--no-dotenv", "sync-main"]);
         command.env("PATH", &path).env("HOME", &home);
         command.env("CAPTURE", &capture).env("INSTALL_MODE", mode);
+        command.env("FIXTURE_TARGET", &target);
         command
     };
 
@@ -88,6 +101,19 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     assert!(!fixture.output(sync("ok")).await.status.success());
     assert!(!capture.exists());
     fs::remove_file(&dirty).unwrap();
+
+    let missing_target = fixture.output(sync("ok")).await;
+    assert!(!missing_target.status.success());
+    assert!(String::from_utf8_lossy(&missing_target.stderr).contains("managed target link"));
+    assert!(!capture.exists(), "missing target cannot reach Cargo");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), old);
+
+    symlink(&target, fixture.repo.join("target")).unwrap();
+    let unmounted = fixture.output(sync("unmounted")).await;
+    assert!(!unmounted.status.success());
+    assert!(String::from_utf8_lossy(&unmounted.stderr).contains("the SSD must be mounted"));
+    assert!(!capture.exists(), "missing SSD mount cannot reach Cargo");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), old);
 
     let failed = fixture.output(sync("fail")).await;
     assert!(!failed.status.success());
