@@ -1,6 +1,7 @@
 """Causal cache contracts against a local fake llama.cpp server; stdlib only."""
 
 import concurrent.futures
+import configparser
 import hashlib
 import http.client
 import importlib.util
@@ -194,6 +195,17 @@ class CacheContracts(unittest.TestCase):
         self.cache = None
         self.cache_thread = None
         self.start_cache()
+
+    def test_cache_service_restart_policy(self) -> None:
+        unit = _SCRIPT.parent.parent / "services" / "hy-mt2-cache.service"
+        settings = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        settings.optionxform = str
+        with unit.open(encoding="utf-8") as source:
+            settings.read_file(source)
+        self.assertEqual(settings["Service"]["Restart"], "always")
+        self.assertEqual(settings["Service"].getint("RestartSec"), 5)
+        self.assertEqual(settings["Unit"]["StartLimitIntervalSec"], "60s")
+        self.assertEqual(settings["Unit"].getint("StartLimitBurst"), 5)
 
     def start_cache(self, upstream: str | None = None, **limits: object) -> None:
         if _MODULE is None:
