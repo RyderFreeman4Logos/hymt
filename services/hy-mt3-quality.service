@@ -14,7 +14,7 @@ ExecStart=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c7
   --jinja -ngl 99 -fit off -fa on \
   -ctk q8_0 -ctv q8_0 \
   -c 16384 --parallel 2 --no-kv-unified \
-  --no-context-shift --n-predict 4096 -cb -ub 256 \
+  --no-context-shift --n-predict 4096 -cb -b 2048 -ub 512 \
   --temp 0.7 --top-k 20 --top-p 0.6 \
   --repeat-penalty 1.05 --min-p 0 --repeat-last-n 64 \
   --host 100.78.159.38 --port 8401
