@@ -1,0 +1,18 @@
+# Use as ~/.config/hymt/config.toml on a new client. For an existing config,
+# merge these fields and retain your endpoint address, credentials and preferences.
+[endpoint]
+url = "http://100.78.159.38:8402/v1" # Replace with your existing API URL if different.
+model = "hy-mt3-7b-q6_k-90aa8361"
+profile = "hy_mt3_7b"
+backend = "llama_cpp"
+
+[backend]
+total_context = 16384
+parallel_slots = 2 # 8192 tokens per slot.
+
+[translation]
+concurrency = 2
+max_output_tokens = 4096
+strict_token_budget = true
+
+# Leave sampler overrides unset to use the defaults in hy-mt3-quality.service.

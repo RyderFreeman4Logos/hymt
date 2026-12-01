@@ -41,7 +41,7 @@ The documented and tested installation path is the Rust workspace on Linux x86_6
 
 ## Configure the endpoint
 
-On first use, `hymt` creates `~/.config/hymt/config.toml` for Hy-MT3 quality on `127.0.0.1:8401`. The supplied systemd unit binds to its configured Tailnet address. Point hymt at that listener or use the shared cache URL shown below.
+On first use, `hymt` creates `~/.config/hymt/config.toml` for Hy-MT3 quality on `127.0.0.1:8401`. The supplied systemd unit binds to its configured Tailnet address. For a client using the shared cache, start with the [Hy-MT3 quality template](config.hy-mt3.example.toml). Merge the template fields into an existing config to retain its URL, credentials and other preferences.
 
 ```toml
 [endpoint]
@@ -54,9 +54,9 @@ backend = "llama_cpp" # "llama_cpp" | "vllm" | "openai_compatible"
 
 [backend]
 # `llama-server -c` is the service-wide allocation. The quality unit reserves
-# 8,192 tokens for its single slot.
-total_context = 8192
-parallel_slots = 1
+# 8,192 tokens for each of its two slots.
+total_context = 16384
+parallel_slots = 2
 # Optional: omit to derive total_context / parallel_slots. Set this explicitly
 # when the backend guarantees a lower per-request limit.
 per_request_context = 8192
@@ -64,7 +64,7 @@ per_request_context = 8192
 [translation]
 max_output_tokens = 4096
 max_source_tokens_per_segment = 384
-concurrency = 1
+concurrency = 2
 stream = true
 config_version = 1
 timeout = 600
@@ -367,11 +367,11 @@ That makes it easier to track regressions in server settings, concurrency, or pr
 
 ## Hy-MT3 7B deployment
 
-These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. The default deployment is Q6_K with one 8,192-token slot.
+These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 7B weights, Apache-2.0. The default deployment is Q6_K with two 8,192-token slots.
 
 | Unit | GGUF | KV cache | Total context | Slots | Per slot |
 |---|---|---|---:|---:|---:|
-| `hy-mt3-quality.service` | Q6_K | q8_0 | 8,192 | 1 | 8,192 |
+| `hy-mt3-quality.service` | Q6_K | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 
@@ -387,24 +387,7 @@ Download from [Xylolabs revision `5e67887f`](https://huggingface.co/Xylolabs/Hy-
 
 `just install-hy-mt3-services` stages the unit files and reloads systemd. All model services conflict with one another, including the Hy-MT2 units below. Start `hy-mt3-quality.service` and enable it once healthy. Disable the previous model's boot unit after switching. Where a cached-entry socket owns port 8401, bind Hy-MT3 to a loopback origin such as `127.0.0.1:8404` with a systemd drop-in, and point the cache at that origin. Use the model's own listener for uncached measurements.
 
-For the quality unit, configure:
-
-```toml
-[endpoint]
-url = "http://100.78.159.38:8402/v1"
-profile = "hy_mt3_7b"
-model = "hy-mt3-7b-q6_k-90aa8361"
-backend = "llama_cpp"
-
-[backend]
-total_context = 8192
-parallel_slots = 1
-
-[translation]
-concurrency = 1
-max_output_tokens = 4096
-strict_token_budget = true
-```
+Use the [client TOML template](config.hy-mt3.example.toml) with the [quality service unit](services/hy-mt3-quality.service). The server defaults to temperature `0.7`, top-k `20`, top-p `0.6`, and repetition penalty `1.05`. It uses an output budget of `4096` tokens when the request leaves it unset. Remove duplicate client sampler settings to inherit the server defaults. [Tencent's Hy-MT3 7B recommendations](https://huggingface.co/tencent/Hy-MT3-7B#inference-and-deployment)
 
 Use the alias, total context, slots and concurrency from the chosen unit for either alternative. The service owns sampler defaults unless `[inference.override]` is present. The profile caps requests at 8,192 context and 4,096 output tokens. CLI and Telegram automatically fetch the tokenizer from [Tencent revision `769b1a2c`](https://huggingface.co/tencent/Hy-MT3-7B/tree/769b1a2c00af445807aa1b623a43f21549b9feae) when the Hy-MT3 tokenizer is missing. `hymt tokenizer download` can prefetch it. Exact budgeting requires the pinned tokenizer bytes and matching llama.cpp metadata for the advertised alias, GGUF basename, supported build `b1-074f1f3`, chat template and EOS. `strict_token_budget = true` rejects a plan when exact evidence is missing.
 
