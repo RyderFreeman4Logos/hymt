@@ -98,6 +98,11 @@ install-hooks:
     lefthook install
     @echo "Lefthook hooks installed."
 
+# Synchronize accepted main and install that exact revision.
+sync-main:
+    mkdir -p -- "$HOME/.local/bin"
+    flock --exclusive --close "$HOME/.local/bin" bash scripts/sync-main.sh
+
 install:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -105,12 +110,23 @@ install:
     if command -v uv >/dev/null 2>&1; then
         uv tool uninstall hymt 2>/dev/null || true
     fi
+    just _install-cli
+    echo "hymt (Rust) installed from {{_repo_root}}"
+
+[positional-arguments]
+_install-cli root="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{_repo_root}}"
     toolchain=()
     if [[ -n "${RUSTUP_TOOLCHAIN:-}" ]]; then
         toolchain=("+${RUSTUP_TOOLCHAIN}")
     fi
-    {{_io_prefix}} cargo "${toolchain[@]}" install --path "{{_repo_root}}/crates/hymt-cli" --locked --force
-    echo "hymt (Rust) installed from {{_repo_root}}"
+    staged_install=()
+    if [[ -n "${1:-}" ]]; then
+        staged_install=(--target-dir target --config 'build.build-dir="target"' --root "$1")
+    fi
+    {{_io_prefix}} cargo "${toolchain[@]}" install --path "{{_repo_root}}/crates/hymt-cli" --locked --force "${staged_install[@]}"
 
 # Install the shared inference cache independently of the Rust CLI.
 install-inference-cache:

@@ -1373,6 +1373,25 @@ os._exit(99)
         self.assertEqual(400, self.request(client_deep)[0])
         self.assertEqual(4, self.state["posts"], "invalid client JSON must not reach generation")
 
+    def _expect_flight_event(
+        self,
+        event: threading.Event,
+        phase: str,
+        leader: concurrent.futures.Future[tuple[int, dict[str, str], bytes]],
+    ) -> None:
+        started = time.monotonic()
+        if event.wait(1):
+            return
+        elapsed = time.monotonic() - started
+        lock = self.state["lock"]
+        upstream = "upstream counters busy"
+        if lock.acquire(blocking=False):
+            try:
+                upstream = f"gets={tuple(self.state.get('gets', ()))!r} posts={self.state['posts']}"
+            finally:
+                lock.release()
+        self.fail(f"{phase} after {elapsed:.3f}s: leader_done={leader.done()} {upstream}")
+
     @unittest.skipUnless(_MODULE, "shared service not implemented yet")
     def test_recursive_post_generation_identity_preserves_json_and_sse_flights(self) -> None:
         deep = b"[" * 1100 + b"0" + b"]" * 1100
@@ -1394,21 +1413,21 @@ os._exit(99)
                 self.state["release"].clear()
                 joined.clear()
                 payload = {"model": "Hy-MT2-7B", "stream": stream}
-                try:
-                    with patch.object(_MODULE, "_Flight", ObservedFlight), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                with patch.object(_MODULE, "_Flight", ObservedFlight), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    try:
                         leader = pool.submit(self.request, payload)
-                        self.assertTrue(self.state["entered"].wait(1))
+                        self._expect_flight_event(self.state["entered"], "leader did not reach upstream", leader)
                         follower = pool.submit(self.request, payload)
-                        self.assertTrue(joined.wait(1), "follower must join the active flight")
+                        self._expect_flight_event(joined, "follower did not join the active flight", leader)
                         self.state["props_raw"] = deep
                         self.state["release"].set()
                         first, second = leader.result(4), follower.result(4)
-                    self.assertEqual((200, expected), (first[0], first[2]))
-                    self.assertEqual((200, "UNKNOWN", expected), (second[0], second[1]["X-Hymt-Cache"], second[2]))
-                    with sqlite3.connect(self.db) as conn:
-                        self.assertEqual(0, conn.execute("SELECT count(*) FROM entries").fetchone()[0])
-                finally:
-                    self.state["release"].set()
+                    finally:
+                        self.state["release"].set()
+                self.assertEqual((200, expected), (first[0], first[2]))
+                self.assertEqual((200, "UNKNOWN", expected), (second[0], second[1]["X-Hymt-Cache"], second[2]))
+                with sqlite3.connect(self.db) as conn:
+                    self.assertEqual(0, conn.execute("SELECT count(*) FROM entries").fetchone()[0])
 
     @unittest.skipUnless(_MODULE, "shared service not implemented yet")
     def test_recursive_follower_revalidation_preserves_completed_reply(self) -> None:
@@ -1428,23 +1447,23 @@ os._exit(99)
                 inner.done = PausedEvent()
         self.state["entered"].clear()
         self.state["release"].clear()
-        try:
-            with patch.object(_MODULE, "_Flight", PausedFlight), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(_MODULE, "_Flight", PausedFlight), concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            try:
                 leader = pool.submit(self.request)
-                self.assertTrue(self.state["entered"].wait(1))
+                self._expect_flight_event(self.state["entered"], "leader did not reach upstream", leader)
                 follower = pool.submit(self.request)
-                self.assertTrue(joined.wait(1), "follower must await the completed leader")
+                self._expect_flight_event(joined, "follower did not await the completed leader", leader)
                 self.state["release"].set()
                 first = leader.result(4)
                 self.assertEqual((200, "MISS", _JSON), (first[0], first[1]["X-Hymt-Cache"], first[2]))
                 self.state["props_raw"] = deep
                 resume.set()
                 second = follower.result(4)
-            self.assertEqual((200, "UNKNOWN", _JSON), (second[0], second[1]["X-Hymt-Cache"], second[2]))
-            self.assertEqual(1, self.state["posts"])
-        finally:
-            self.state["release"].set()
-            resume.set()
+            finally:
+                self.state["release"].set()
+                resume.set()
+        self.assertEqual((200, "UNKNOWN", _JSON), (second[0], second[1]["X-Hymt-Cache"], second[2]))
+        self.assertEqual(1, self.state["posts"])
 
     @unittest.skipUnless(_MODULE, "shared service not implemented yet")
     def test_body_response_deadline_and_follower_limits(self) -> None:

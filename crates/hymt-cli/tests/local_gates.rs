@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
+#[path = "support/release_sync.rs"]
+mod release_sync;
+
 struct Fixture {
     root: PathBuf,
     root_identity: (u64, u64, u32),

@@ -227,6 +227,7 @@ enum Cmd {
     /// Translate structured configuration text
     TranslateConfig(TranslateConfigArgs),
     /// Run the Telegram CN↔EN translation bot (long-poll until Ctrl+C)
+    #[cfg_attr(feature = "telegram", command(version = env!("HYMT_VERSION")))]
     Telegram(TelegramArgs),
     /// Translate positional text or a file (default command)
     #[command(external_subcommand)]

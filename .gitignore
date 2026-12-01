@@ -74,6 +74,9 @@ docs/_build/
 
 # PyBuilder
 .pybuilder/
+
+# Cargo build directories and the managed workspace symlink
+/target
 target/
 
 # Jupyter Notebook
