@@ -735,14 +735,19 @@ fn plan_translation_input(
         profile: counting_profile,
         input_capacity,
     };
-    let coherent_sections = coherent_paragraph_sections(
+    let mut coherent_sections = coherent_paragraph_sections(
         &doc_plan,
         &budget_options,
         available,
         policy.keep_field_placeholder_context,
     )?;
-    let (segments, indexes, groups) =
-        segment_document_plan(&mut doc_plan, segmenter, available, &coherent_sections)?;
+    let (segments, indexes, groups) = segment_document_plan(
+        &mut doc_plan,
+        segmenter,
+        available,
+        &mut coherent_sections,
+        (!policy.keep_field_placeholder_context).then_some(&budget_options),
+    )?;
     let fitted = fit_segments_to_final_request_budget(segments, indexes, groups, budget_options)?;
     let counting_source =
         if overhead.source == TokenCountingSource::Approximate || fitted.used_approximate {
@@ -818,6 +823,24 @@ struct FinalRequestBudgetOptions<'a> {
     segmenter: &'a Segmenter,
     profile: ModelProfile,
     input_capacity: usize,
+}
+
+impl FinalRequestBudgetOptions<'_> {
+    fn fits_request(&self, source: &str) -> Result<bool> {
+        let prompt = prompt_for_budget(
+            source,
+            self.target_lang,
+            self.template,
+            self.prompt_opts,
+            self.config,
+        )?;
+        let request = count_final_request(self.profile, self.segmenter, &prompt);
+        if request.tokens > self.input_capacity {
+            return Ok(false);
+        }
+        reject_approximate_budget_if_strict(request.source, self.config)?;
+        Ok(true)
+    }
 }
 
 fn prompt_for_budget(
@@ -1067,19 +1090,7 @@ fn coherent_paragraph_sections(
         let coherent = markdown_ownership::is_coherent_inline_paragraph(&section.text)
             || (keep_field_placeholder_context
                 && structured_toml::is_placeholder_prose(&section.text));
-        if !coherent {
-            continue;
-        }
-        let prompt = prompt_for_budget(
-            &section.text,
-            options.target_lang,
-            options.template,
-            options.prompt_opts,
-            options.config,
-        )?;
-        let request = count_final_request(options.profile, options.segmenter, &prompt);
-        if request.tokens <= options.input_capacity {
-            reject_approximate_budget_if_strict(request.source, options.config)?;
+        if coherent && options.fits_request(&section.text)? {
             if let Some(owner) = section.paragraph_index {
                 selected.insert(owner);
             }
@@ -1092,7 +1103,8 @@ fn segment_document_plan(
     doc_plan: &mut DocumentLanguagePlan,
     segmenter: &Segmenter,
     max_tokens: usize,
-    coherent_sections: &BTreeSet<usize>,
+    coherent_sections: &mut BTreeSet<usize>,
+    wrapped_body_budget: Option<&FinalRequestBudgetOptions<'_>>,
 ) -> Result<SegmentPlanResult> {
     let source: String = doc_plan
         .sections
@@ -1121,7 +1133,13 @@ fn segment_document_plan(
         }
         return Ok((vec![source], vec![0], vec![vec![0]]));
     }
-    split_oversized_protected_blocks(doc_plan, segmenter, max_tokens, coherent_sections);
+    split_oversized_protected_blocks(
+        doc_plan,
+        segmenter,
+        max_tokens,
+        coherent_sections,
+        wrapped_body_budget,
+    )?;
     let mut segments: Vec<String> = Vec::new();
     let mut indexes: Vec<usize> = Vec::new();
     let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -3057,7 +3075,14 @@ mod tests {
         {
             return config.clone();
         }
-        split_oversized_protected_blocks(&mut document, &segmenter, usize::MAX, &BTreeSet::new());
+        split_oversized_protected_blocks(
+            &mut document,
+            &segmenter,
+            usize::MAX,
+            &mut BTreeSet::new(),
+            None,
+        )
+        .unwrap();
         let cap = translation_section_groups(&document)
             .iter()
             .map(|group| {

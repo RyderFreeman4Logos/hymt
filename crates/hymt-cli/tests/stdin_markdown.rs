@@ -1,6 +1,7 @@
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,11 @@ struct ProviderProgress {
 struct OutputCapture {
     stdout_bytes: usize,
     stderr_tail: Vec<u8>,
+}
+
+fn report_fixture_deadline(details: std::fmt::Arguments<'_>) {
+    // Bypass libtest capture so the snapshot survives a stuck cleanup.
+    let _ = writeln!(std::io::stderr().lock(), "{details}");
 }
 
 async fn read_fixture_request(
@@ -355,15 +361,37 @@ async fn redirected_stdin_publishes_model_content_and_handles_transport_failures
             Ok(result) => result,
             Err(_) => {
                 let wait_elapsed = wait_started.elapsed();
+                let output = capture
+                    .try_lock()
+                    .map(|capture| {
+                        format!(
+                            "stdout_bytes={} stderr_tail={:?}",
+                            capture.stdout_bytes,
+                            String::from_utf8_lossy(&capture.stderr_tail),
+                        )
+                    })
+                    .unwrap_or_else(|error| format!("output unavailable ({error})"));
+                report_fixture_deadline(format_args!(
+                    "stdin fixture deadline: case={case} pid={pid:?} wait_elapsed={wait_elapsed:?} requests={} progress={:?} provider_finished={} stdout_finished={} stderr_finished={} {output}",
+                    requests.load(Ordering::SeqCst),
+                    progress.try_lock().as_deref(),
+                    provider.is_finished(),
+                    stdout_reader.is_finished(),
+                    stderr_reader.is_finished(),
+                ));
                 let kill = child.start_kill();
                 let reap = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 stdout_reader.abort();
                 stderr_reader.abort();
-                let _ = stdout_reader.await;
-                let _ = stderr_reader.await;
+                let stdout_result = stdout_reader
+                    .await
+                    .map(|result| result.map(|bytes| bytes.len()));
+                let stderr_result = stderr_reader.await;
                 provider.abort();
                 let provider_result = provider.await;
-                eprintln!("{}", diagnostic(&provider_result, wait_elapsed));
+                eprintln!(
+                    "stdin fixture cleanup: kill={kill:?} reap={reap:?} stdout={stdout_result:?} stderr={stderr_result:?} provider={provider_result:?}"
+                );
                 kill.expect("timed-out child must be killed");
                 reap.expect("timed-out child must be reaped").unwrap();
                 panic!("stdin translation timed out");
@@ -438,8 +466,51 @@ async fn redirected_stdin_publishes_model_content_and_handles_transport_failures
     }
 }
 
+async fn read_fixture_prefix(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    prefix: &mut [u8],
+    received: &mut usize,
+) -> std::io::Result<()> {
+    while *received < prefix.len() {
+        let count = reader.read(&mut prefix[*received..]).await?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete tee prefix",
+            ));
+        }
+        *received += count;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tee_prefix_keeps_partial_bytes_when_observation_is_cancelled() {
+    let (mut reader, mut writer) = tokio::io::duplex(16);
+    let mut prefix = [0; 4];
+    let mut received = 0;
+    for expected in [b"".as_slice(), b"FIR".as_slice()] {
+        writer.write_all(expected).await.unwrap();
+        tokio::select! {
+            biased;
+            result = read_fixture_prefix(&mut reader, &mut prefix, &mut received) => {
+                panic!("short prefix with an open writer must still be pending: {result:?}");
+            }
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(&prefix[..received], expected);
+    }
+    drop(writer);
+    let error = read_fixture_prefix(&mut reader, &mut prefix, &mut received)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(&prefix[..received], b"FIR");
+}
+
 #[tokio::test]
 async fn default_stream_reaches_tee_before_later_paragraph_completes() {
+    const FIRST_REPLY: &str = "FIRST_REPLY";
     for from_file in [false, true] {
         let home = TestHome::new();
         let source = "First source paragraph.\n\nSecond source paragraph.";
@@ -453,9 +524,11 @@ async fn default_stream_reaches_tee_before_later_paragraph_completes() {
         )).unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let second_request_seen = Arc::new(AtomicBool::new(false));
         let provider = tokio::spawn({
             let entered = Arc::clone(&entered);
             let release = Arc::clone(&release);
+            let second_request_seen = Arc::clone(&second_request_seen);
             async move {
                 let mut attempt = 0;
                 while attempt < 2 {
@@ -473,11 +546,12 @@ async fn default_stream_reaches_tee_before_later_paragraph_completes() {
                                 "text/event-stream",
                                 format!(
                                     "data: {}\n\ndata: [DONE]\n\n",
-                                    serde_json::json!({"choices":[{"index":0,"delta":{"content":"FIRST_REPLY"},"finish_reason":"stop"}]})
+                                    serde_json::json!({"choices":[{"index":0,"delta":{"content":FIRST_REPLY},"finish_reason":"stop"}]})
                                 ),
                             )
                         } else {
                             assert_eq!(attempt, 2);
+                            second_request_seen.store(true, Ordering::SeqCst);
                             entered.notify_one();
                             release.notified().await;
                             ("application/json", serde_json::json!({"choices":[{"message":{"content":"SECOND_REPLY"},"finish_reason":"stop"}]}).to_string())
@@ -530,13 +604,27 @@ async fn default_stream_reaches_tee_before_later_paragraph_completes() {
             drop(child.stdin.take());
         }
         let mut stdout = tee.stdout.take().unwrap();
+        let mut prefix = [0; FIRST_REPLY.len()];
+        let mut received = 0;
         let observed = tokio::time::timeout(Duration::from_secs(5), async {
-            entered.notified().await;
-            let mut prefix = vec![0; "FIRST_REPLY".len()];
-            stdout.read_exact(&mut prefix).await?;
-            Ok::<_, std::io::Error>(prefix)
+            tokio::try_join!(
+                async {
+                    entered.notified().await;
+                    Ok(())
+                },
+                read_fixture_prefix(&mut stdout, &mut prefix, &mut received),
+            )
         })
         .await;
+        let reached_tee = matches!(&observed, Ok(Ok(_))) && prefix == FIRST_REPLY.as_bytes();
+        if !reached_tee {
+            report_fixture_deadline(format_args!(
+                "stream fixture observation: from_file={from_file} observation={observed:?} second_request_seen={} prefix_bytes={received} prefix={:?} provider_finished={}",
+                second_request_seen.load(Ordering::SeqCst),
+                String::from_utf8_lossy(&prefix[..received]),
+                provider.is_finished(),
+            ));
+        }
         release.notify_one();
         let mut rest = Vec::new();
         // Completion includes durable history; use the existing child-wait budget.
@@ -548,23 +636,31 @@ async fn default_stream_reaches_tee_before_later_paragraph_completes() {
         })
         .await;
         if !matches!(&finished, Ok(Ok(_))) {
-            eprintln!("stream fixture completion={finished:?}, child={:?}, tee={:?}, provider_finished={}, rest={:?}, stderr={}", child.try_wait(), tee.try_wait(), provider.is_finished(), String::from_utf8_lossy(&rest), std::fs::read_to_string(&stderr_path).unwrap());
+            report_fixture_deadline(format_args!(
+                "stream fixture completion={finished:?}, child={:?}, tee={:?}, provider_finished={}, rest={:?}",
+                child.try_wait(),
+                tee.try_wait(),
+                provider.is_finished(),
+                String::from_utf8_lossy(&rest),
+            ));
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = tee.kill().await;
             let _ = tee.wait().await;
+            eprintln!(
+                "stream fixture stderr_after_cleanup={:?}",
+                std::fs::read_to_string(&stderr_path),
+            );
         }
         provider.abort();
         let _ = provider.await;
-        assert_eq!(
-            observed
-                .expect("completed paragraph must reach tee while the next response is held open")
-                .unwrap(),
-            b"FIRST_REPLY"
+        assert!(
+            reached_tee,
+            "completed paragraph must reach tee while the next response is held open"
         );
         let (child_status, tee_status) = finished.unwrap().unwrap();
         assert!(child_status.success() && tee_status.success());
-        let mut all = b"FIRST_REPLY".to_vec();
+        let mut all = prefix.to_vec();
         all.extend(rest);
         assert_eq!(all, b"FIRST_REPLY\n\nSECOND_REPLY\n");
         assert_eq!(std::fs::read(output).unwrap(), all);

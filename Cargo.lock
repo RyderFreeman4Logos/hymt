@@ -888,6 +888,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
  "hex",
  "hymt-cache",
  "hymt-client",
