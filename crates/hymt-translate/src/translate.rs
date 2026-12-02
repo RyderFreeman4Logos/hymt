@@ -260,6 +260,7 @@ pub struct TranslationPlan {
     pub segment_section_indexes: Vec<usize>,
     /// For each segment: all section indexes in its group (for correct reconstruction).
     pub segment_section_groups: Vec<Vec<usize>>,
+    prepared_link_prompts: HashMap<usize, String>,
     original_paragraphs: Vec<retained_original::SourceParagraph>,
     /// Original paragraph occurrences admitted as complete, budget-fitting requests.
     coherent_paragraphs: BTreeSet<usize>,
@@ -325,6 +326,28 @@ struct SegmentTranslateOutcome {
 impl TranslationPlan {
     pub fn segment_count(&self) -> usize {
         self.segments.len()
+    }
+
+    fn prepared_prompt(&self, index: usize) -> Option<&str> {
+        self.prepared_link_prompts.get(&index).map(String::as_str)
+    }
+
+    pub(crate) fn segment_cache_hashes(&self) -> Vec<String> {
+        self.segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| match self.prepared_prompt(index) {
+                Some(prompt) => {
+                    let mut hash = Sha256::new();
+                    hash.update(b"hymt-markdown-link-request-v1\0");
+                    hash.update(hymt_core::completeness::OUTPUT_ADMISSION_VERSION);
+                    hash.update([0]);
+                    hash.update(prompt.as_bytes());
+                    hex::encode(hash.finalize())
+                }
+                None => segment_cache_hash(segment),
+            })
+            .collect()
     }
 
     /// Reassemble translated segments into the final document, restoring untranslated sections.
@@ -718,6 +741,7 @@ fn plan_translation_input(
             document_plan: None,
             segment_section_indexes: Vec::new(),
             segment_section_groups: Vec::new(),
+            prepared_link_prompts: HashMap::new(),
             original_paragraphs: Vec::new(),
             coherent_paragraphs: BTreeSet::new(),
         });
@@ -741,14 +765,17 @@ fn plan_translation_input(
         available,
         policy.keep_field_placeholder_context,
     )?;
-    let (segments, indexes, groups) = segment_document_plan(
+    let (segments, indexes, groups, link_prompts) = segment_document_plan(
         &mut doc_plan,
         segmenter,
         available,
         &mut coherent_sections,
         (!policy.keep_field_placeholder_context).then_some(&budget_options),
     )?;
-    let fitted = fit_segments_to_final_request_budget(segments, indexes, groups, budget_options)?;
+    let mut fitted =
+        fit_segments_to_final_request_budget(segments, indexes, groups, &budget_options)?;
+    let prepared_link_prompts =
+        admit_link_prompts(&mut fitted, &doc_plan, link_prompts, &budget_options);
     let counting_source =
         if overhead.source == TokenCountingSource::Approximate || fitted.used_approximate {
             TokenCountingSource::Approximate
@@ -779,6 +806,7 @@ fn plan_translation_input(
         document_plan: Some(doc_plan),
         segment_section_indexes: fitted.indexes,
         segment_section_groups: fitted.groups,
+        prepared_link_prompts,
         original_paragraphs,
         coherent_paragraphs: coherent_sections,
     })
@@ -826,6 +854,14 @@ struct FinalRequestBudgetOptions<'a> {
 }
 
 impl FinalRequestBudgetOptions<'_> {
+    fn contextual_link_labels(&self) -> bool {
+        self.profile == ModelProfile::HyMt3_7b
+            && self.segmenter.has_exact_tokenizer()
+            && *self.template == TemplateType::Default
+            && language_spec_or_none(self.target_lang)
+                .is_some_and(|spec| spec.canonical_code == "zh")
+    }
+
     fn fits_request(&self, source: &str) -> Result<bool> {
         let prompt = prompt_for_budget(
             source,
@@ -850,13 +886,33 @@ fn prompt_for_budget(
     opts: &PromptOpts,
     config: &HotConfig,
 ) -> Result<String> {
-    let mut prompt = build_prompt(segment, target_lang, template, opts)?;
+    Ok(prompt_with_retry_instruction(
+        build_prompt(segment, target_lang, template, opts)?,
+        segment,
+        config,
+    ))
+}
+
+fn prompt_with_retry_instruction(mut prompt: String, segment: &str, config: &HotConfig) -> String {
     // Execution uses this exact retry prompt, including every source URL, so
     // response-dependent hints cannot exceed the reservation or change tokenization.
     if config.completeness_max_retries() > 0 {
         prompt.push_str(&completeness_retry_instruction(segment));
     }
-    Ok(prompt)
+    prompt
+}
+
+fn render_segment_prompt(
+    segment: &str,
+    prepared_prompt: Option<&str>,
+    target_lang: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+) -> Result<String> {
+    if let Some(prompt) = prepared_prompt {
+        return Ok(prompt.to_owned());
+    }
+    Ok(build_prompt(segment, target_lang, template, opts)?)
 }
 
 fn count_final_request(
@@ -958,7 +1014,7 @@ fn fit_segments_to_final_request_budget(
     segments: Vec<String>,
     indexes: Vec<usize>,
     groups: Vec<Vec<usize>>,
-    options: FinalRequestBudgetOptions<'_>,
+    options: &FinalRequestBudgetOptions<'_>,
 ) -> Result<FittedSegments> {
     let mut fitted = FittedSegments {
         segments: Vec::new(),
@@ -1030,7 +1086,47 @@ fn fit_segments_to_final_request_budget(
     Ok(fitted)
 }
 
-type SegmentPlanResult = (Vec<String>, Vec<usize>, Vec<Vec<usize>>);
+fn admit_link_prompts(
+    fitted: &mut FittedSegments,
+    document: &DocumentLanguagePlan,
+    mut section_prompts: HashMap<usize, String>,
+    options: &FinalRequestBudgetOptions<'_>,
+) -> HashMap<usize, String> {
+    let mut prepared = HashMap::new();
+    for (index, (segment, group)) in fitted.segments.iter().zip(&fitted.groups).enumerate() {
+        if section_prompts.is_empty() {
+            break;
+        }
+        let [section] = group.as_slice() else {
+            continue;
+        };
+        if document.sections.get(*section).map(|section| &section.text) != Some(segment) {
+            continue;
+        }
+        let Some(prompt) = section_prompts.remove(section) else {
+            continue;
+        };
+        let retry = prompt_with_retry_instruction(prompt.clone(), segment, options.config);
+        let initial = count_final_request(options.profile, options.segmenter, &prompt);
+        let retry = count_final_request(options.profile, options.segmenter, &retry);
+        let tokens = initial.tokens.max(retry.tokens);
+        if initial.source == TokenCountingSource::Local
+            && retry.source == TokenCountingSource::Local
+            && tokens <= options.input_capacity
+        {
+            fitted.segment_input_tokens[index] = tokens;
+            prepared.insert(index, prompt);
+        }
+    }
+    prepared
+}
+
+type SegmentPlanResult = (
+    Vec<String>,
+    Vec<usize>,
+    Vec<Vec<usize>>,
+    HashMap<usize, String>,
+);
 
 mod completeness_admission;
 pub(crate) mod offline_replay;
@@ -1044,6 +1140,7 @@ mod structured_readable;
 pub use structured_readable::ReadableConfigTranslation;
 mod structured_toml;
 pub use structured_toml::TomlTranslation;
+mod markdown_link_context;
 mod markdown_ownership;
 #[cfg(test)]
 use markdown_ownership::protected_markdown_block_ranges;
@@ -1125,15 +1222,15 @@ fn segment_document_plan(
         section.should_translate = should_translate;
         doc_plan.sections = vec![section];
         if !should_translate {
-            return Ok((Vec::new(), Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), HashMap::new()));
         }
         let tokens = segmenter.count_tokens(&source);
         if tokens > max_tokens {
             anyhow::bail!("atomic JSON document is {tokens}/{max_tokens} source tokens; it cannot be split without losing its identity contract");
         }
-        return Ok((vec![source], vec![0], vec![vec![0]]));
+        return Ok((vec![source], vec![0], vec![vec![0]], HashMap::new()));
     }
-    split_oversized_protected_blocks(
+    let link_prompts = split_oversized_protected_blocks(
         doc_plan,
         segmenter,
         max_tokens,
@@ -1159,7 +1256,7 @@ fn segment_document_plan(
         }
         segments.extend(segs);
     }
-    Ok((segments, indexes, groups))
+    Ok((segments, indexes, groups, link_prompts))
 }
 
 fn has_unparsed_link_syntax(text: &str) -> bool {
@@ -1310,6 +1407,7 @@ struct SegmentTranslateRequest<'a> {
     index: usize,
     client: &'a TranslationClient,
     segment: &'a str,
+    prepared_prompt: Option<&'a str>,
     target_lang: &'a str,
     template: &'a TemplateType,
     opts: &'a PromptOpts,
@@ -1330,23 +1428,28 @@ fn map_segment_http_error(
 }
 
 async fn translate_segment_with_completeness(
-    index: usize,
-    client: &TranslationClient,
-    source: &str,
-    target_lang: &str,
-    template: &TemplateType,
-    opts: &PromptOpts,
-    config: &HotConfig,
+    request: SegmentTranslateRequest<'_>,
 ) -> Result<SegmentTranslateOutcome> {
-    let segment = source;
+    let SegmentTranslateRequest {
+        index,
+        client,
+        segment,
+        prepared_prompt,
+        target_lang,
+        template,
+        opts,
+        config,
+    } = request;
+    let initial_prompt =
+        render_segment_prompt(segment, prepared_prompt, target_lang, template, opts)?;
     let max_retries = config.completeness_max_retries() as usize;
     let mut last: Option<CheckedAttempt> = None;
 
     for attempt in 0..=max_retries {
         let prompt = if attempt > 0 {
-            prompt_for_budget(segment, target_lang, template, opts, config)?
+            prompt_with_retry_instruction(initial_prompt.clone(), segment, config)
         } else {
-            build_prompt(segment, target_lang, template, opts)?
+            initial_prompt.clone()
         };
 
         let completion = client
@@ -1382,7 +1485,7 @@ async fn translate_segment_with_completeness(
     }
 
     let last = last.expect("a retry loop always has at least one attempt");
-    validate_exhausted_attempt(index, source, &last, opts, config)?;
+    validate_exhausted_attempt(index, segment, &last, opts, config)?;
     eprintln!(
         "Warning: segment {} exceeded {} retries; retaining its complete original paragraph \
          (last mechanical failures={:?})",
@@ -1391,7 +1494,7 @@ async fn translate_segment_with_completeness(
         last.validation.checks_failed,
     );
     Ok(SegmentTranslateOutcome {
-        text: source.to_owned(),
+        text: segment.to_owned(),
         completeness_degraded: true,
         initial_request: false,
         cold_generation: false,
@@ -1500,8 +1603,9 @@ async fn translate_segment_with_completeness_streaming(
 ) -> Result<SegmentTranslateOutcome> {
     let max_retries = request.config.completeness_max_retries() as usize;
     timing.log(request.index, "queue_enter");
-    let mut prompt = build_prompt(
+    let initial_prompt = render_segment_prompt(
         request.segment,
+        request.prepared_prompt,
         request.target_lang,
         request.template,
         request.opts,
@@ -1510,10 +1614,13 @@ async fn translate_segment_with_completeness_streaming(
     let mut stream = if output_mode == StreamOutputMode::Optimistic {
         request
             .client
-            .translate_stream_with_completion(&prompt)
+            .translate_stream_with_completion(&initial_prompt)
             .await
     } else {
-        request.client.translate_stream_with_recovery(&prompt).await
+        request
+            .client
+            .translate_stream_with_recovery(&initial_prompt)
+            .await
     }
     .map_err(|e| map_segment_http_error(request.index, request.segment, e))?;
     let mut translated = String::new();
@@ -1580,13 +1687,8 @@ async fn translate_segment_with_completeness_streaming(
 
     for attempt in 1..=max_retries {
         timing.log(request.index, "completeness_retry_begin");
-        prompt = prompt_for_budget(
-            request.segment,
-            request.target_lang,
-            request.template,
-            request.opts,
-            request.config,
-        )?;
+        let prompt =
+            prompt_with_retry_instruction(initial_prompt.clone(), request.segment, request.config);
 
         let completion = request
             .client
@@ -1670,6 +1772,7 @@ fn spawn_streaming_segment(
     let index = request.index;
     let client = request.client.clone();
     let segment = request.segment.to_owned();
+    let prepared_prompt = request.prepared_prompt.map(str::to_owned);
     let target = request.target_lang.to_owned();
     let template = request.template.clone();
     let opts = request.opts.clone();
@@ -1681,6 +1784,7 @@ fn spawn_streaming_segment(
                 index,
                 client: &client,
                 segment: &segment,
+                prepared_prompt: prepared_prompt.as_deref(),
                 target_lang: &target,
                 template: &template,
                 opts: &opts,
@@ -1815,11 +1919,7 @@ async fn translate_text_planned(
         inference_fingerprint: inference_fingerprint.hash(),
     };
     validate_segment_source_positions(&plan)?;
-    let seg_hashes: Vec<String> = plan
-        .segments
-        .iter()
-        .map(|s| segment_cache_hash(s))
-        .collect();
+    let seg_hashes = plan.segment_cache_hashes();
     let _seg_tokens: Vec<usize> = plan
         .segments
         .iter()
@@ -1897,21 +1997,23 @@ async fn translate_text_planned(
         for &idx in &missing {
             let client = ctx.client.clone();
             let segment = plan.segments[idx].clone();
+            let prepared_prompt = plan.prepared_prompt(idx).map(str::to_owned);
             let target = target_lang.to_owned();
             let tmpl = template.clone();
             let cloned_opts = opts.clone();
             let cfg = ctx.config.clone();
 
             join_set.spawn(async move {
-                let outcome = translate_segment_with_completeness(
-                    idx,
-                    &client,
-                    &segment,
-                    &target,
-                    &tmpl,
-                    &cloned_opts,
-                    &cfg,
-                )
+                let outcome = translate_segment_with_completeness(SegmentTranslateRequest {
+                    index: idx,
+                    client: &client,
+                    segment: &segment,
+                    prepared_prompt: prepared_prompt.as_deref(),
+                    target_lang: &target,
+                    template: &tmpl,
+                    opts: &cloned_opts,
+                    config: &cfg,
+                })
                 .await?;
                 Ok((idx, outcome))
             });
@@ -2321,11 +2423,7 @@ async fn translate_text_stream_inner(
         inference_fingerprint: inference_fingerprint.hash(),
     };
     validate_segment_source_positions(&plan)?;
-    let seg_hashes: Vec<String> = plan
-        .segments
-        .iter()
-        .map(|s| segment_cache_hash(s))
-        .collect();
+    let seg_hashes = plan.segment_cache_hashes();
     let _seg_tokens: Vec<usize> = plan
         .segments
         .iter()
@@ -2439,6 +2537,7 @@ async fn translate_text_stream_inner(
                     index,
                     client: ctx.client,
                     segment: &plan.segments[index],
+                    prepared_prompt: plan.prepared_prompt(index),
                     target_lang,
                     template,
                     opts,
@@ -2474,6 +2573,7 @@ async fn translate_text_stream_inner(
                             index,
                             client: ctx.client,
                             segment: &plan.segments[index],
+                            prepared_prompt: plan.prepared_prompt(index),
                             target_lang,
                             template,
                             opts,
@@ -5744,6 +5844,7 @@ After ordinary prose must also be translated in document order.\n"
             document_plan: None,
             segment_section_indexes: vec![],
             segment_section_groups: vec![],
+            prepared_link_prompts: HashMap::new(),
             original_paragraphs: Vec::new(),
             coherent_paragraphs: BTreeSet::new(),
         };
@@ -5786,6 +5887,7 @@ After ordinary prose must also be translated in document order.\n"
             document_plan: Some(document_plan),
             segment_section_indexes: vec![groups[0][0], groups[1][0]],
             segment_section_groups: groups,
+            prepared_link_prompts: HashMap::new(),
             original_paragraphs: Vec::new(),
             coherent_paragraphs: BTreeSet::new(),
         };

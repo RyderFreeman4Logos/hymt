@@ -1,7 +1,9 @@
-use super::{DocumentLanguagePlan, FinalRequestBudgetOptions, SectionKind, Segmenter};
+use super::{
+    markdown_link_context, DocumentLanguagePlan, FinalRequestBudgetOptions, SectionKind, Segmenter,
+};
 use anyhow::Result;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 // Keep parser-resolved identity separate from the translated display label.
@@ -215,7 +217,7 @@ pub(super) fn split_oversized_protected_blocks(
     max_tokens: usize,
     coherent_sections: &mut BTreeSet<usize>,
     wrapped_body_budget: Option<&FinalRequestBudgetOptions<'_>>,
-) -> Result<()> {
+) -> Result<HashMap<usize, String>> {
     let original: String = doc_plan
         .sections
         .iter()
@@ -233,7 +235,10 @@ pub(super) fn split_oversized_protected_blocks(
         .iter()
         .map(|section| section.text.as_str())
         .collect();
-    let structural_ranges = merge_ranges(protected_markdown_structure_ranges(&source));
+    let context_budget = wrapped_body_budget.filter(|budget| budget.contextual_link_labels());
+    let structure = markdown_structure(&source, context_budget.is_some());
+    let structural_ranges = merge_ranges(structure.protected_ranges);
+    let mut isolated_gaps = Vec::new();
     let mut structural_cursor = 0;
     let mut offset = 0;
     let mut split_sections = Vec::with_capacity(doc_plan.sections.len());
@@ -292,6 +297,14 @@ pub(super) fn split_oversized_protected_blocks(
                 continue;
             }
             if cursor < range.start {
+                let gap = start + cursor..start + range.start;
+                if structure
+                    .literal_label_ranges
+                    .binary_search_by_key(&(gap.start, gap.end), |label| (label.start, label.end))
+                    .is_ok()
+                {
+                    isolated_gaps.push((gap, split_sections.len()));
+                }
                 let mut before = section.clone();
                 before.text = section.text[cursor..range.start].to_owned();
                 split_sections.push(before);
@@ -309,7 +322,21 @@ pub(super) fn split_oversized_protected_blocks(
         }
     }
     doc_plan.sections = split_sections;
-    Ok(())
+    let Some(budget) = context_budget else {
+        return Ok(HashMap::new());
+    };
+    markdown_link_context::link_prompts(
+        &source,
+        &structure.source_urls,
+        &isolated_gaps,
+        |paragraph| {
+            #[cfg(test)]
+            super::tests::ownership_interval_tests::visit(4);
+            let oversized = segmenter.count_tokens(paragraph) > max_tokens
+                || !budget.fits_request(paragraph)?;
+            Ok(oversized && is_coherent_inline_paragraph(paragraph))
+        },
+    )
 }
 
 /// Find the sole literal text leaf when the full document protects exactly its flanks.
@@ -440,9 +467,15 @@ pub(super) fn protected_markdown_block_ranges(text: &str) -> Vec<std::ops::Range
     ranges
 }
 
+struct MarkdownStructure {
+    protected_ranges: Vec<Range<usize>>,
+    source_urls: Vec<Range<usize>>,
+    literal_label_ranges: Vec<Range<usize>>,
+}
+
 /// Translate literal inline text leaves; keep their complete syntax source-owned.
 /// Parser byte ranges preserve nested delimiters without inventing Markdown grammar.
-fn protected_markdown_structure_ranges(text: &str) -> Vec<Range<usize>> {
+fn markdown_structure(text: &str, contextual_links: bool) -> MarkdownStructure {
     let parser = Parser::new(text);
     let mut owned: Vec<_> = parser
         .reference_definitions()
@@ -453,6 +486,11 @@ fn protected_markdown_structure_ranges(text: &str) -> Vec<Range<usize>> {
     // also include later duplicate definitions; translating them creates visible
     // prose from hidden syntax. Preserve these bytes using the same offset parser.
     let events: Vec<_> = parser.into_offset_iter().collect();
+    let literal_label_ranges = if contextual_links {
+        markdown_link_context::literal_label_ranges(text, &events)
+    } else {
+        Vec::new()
+    };
     let covered = merge_ranges(
         events
             .iter()
@@ -628,7 +666,11 @@ fn protected_markdown_structure_ranges(text: &str) -> Vec<Range<usize>> {
         opaque.push(range);
     }
     exclude_opaque(&mut editable, opaque);
-    owned_gaps(text, owned, &editable)
+    MarkdownStructure {
+        protected_ranges: owned_gaps(text, owned, &editable),
+        source_urls,
+        literal_label_ranges,
+    }
 }
 
 fn exclude_opaque(editable: &mut Vec<Range<usize>>, mut opaque: Vec<Range<usize>>) {
@@ -727,7 +769,7 @@ fn is_markdown_table_separator(line: &str) -> bool {
 
 #[cfg(test)]
 mod document_proof_tests {
-    use super::protected_markdown_structure_ranges;
+    use super::markdown_structure;
 
     #[test]
     fn duplicate_hidden_reference_definition_is_source_owned() {
@@ -735,7 +777,8 @@ mod document_proof_tests {
         let source = format!("[label][id]\n\n[id]: ../first \"Title\"\n{hidden}");
         let start = source.find(hidden).unwrap();
         let end = start + hidden.len();
-        assert!(protected_markdown_structure_ranges(&source)
+        assert!(markdown_structure(&source, false)
+            .protected_ranges
             .iter()
             .any(|range| range.start <= start && end <= range.end));
     }

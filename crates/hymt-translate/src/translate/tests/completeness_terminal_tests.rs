@@ -152,15 +152,16 @@ async fn exhausted_length_is_rejected_before_segment_success() {
         .await;
         let config = make_stream_config(&server.endpoint_url);
         let client = TranslationClient::new(config.clone()).unwrap();
-        let result = translate_segment_with_completeness(
-            0,
-            &client,
-            source,
-            "zh",
-            &TemplateType::Default,
-            &PromptOpts::default(),
-            &config,
-        )
+        let result = translate_segment_with_completeness(SegmentTranslateRequest {
+            index: 0,
+            client: &client,
+            segment: source,
+            prepared_prompt: None,
+            target_lang: "zh",
+            template: &TemplateType::Default,
+            opts: &PromptOpts::default(),
+            config: &config,
+        })
         .await;
         assert!(result.is_err(), "{failure} must not become segment success");
         assert!(format!("{:#}", result.err().unwrap()).contains(failure));
@@ -242,15 +243,16 @@ async fn explicit_warn_only_retains_original_instead_of_best_effort() {
         warn_only_completeness: Some(true),
         ..PromptOpts::default()
     };
-    let outcome = translate_segment_with_completeness(
-        0,
-        &client,
-        source,
-        "zh",
-        &TemplateType::Default,
-        &opts,
-        &config,
-    )
+    let outcome = translate_segment_with_completeness(SegmentTranslateRequest {
+        index: 0,
+        client: &client,
+        segment: source,
+        prepared_prompt: None,
+        target_lang: "zh",
+        template: &TemplateType::Default,
+        opts: &opts,
+        config: &config,
+    })
     .await
     .unwrap();
     assert!(outcome.completeness_degraded);
