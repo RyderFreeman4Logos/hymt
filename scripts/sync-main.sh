@@ -69,7 +69,23 @@ if ! has_revision "$installed" || ! "$installed" telegram --version >/dev/null 2
     replacement=
     trap '[[ -z $replacement ]] || rm -f -- "$replacement"; rm -rf -- "$stage"' EXIT
 
-    just _install-cli "$stage"
+    memory_high=$((768 * 1024 * 1024))
+    memory_max=$((3 * 1024 * 1024 * 1024))
+    systemd-run --user --scope --quiet \
+        --property="MemoryHigh=$memory_high" --property="MemoryMax=$memory_max" \
+        -- bash -es -- "$stage" "$memory_high" "$memory_max" <<'BUILD'
+membership=$(cat /proc/self/cgroup)
+cgroup="/sys/fs/cgroup${membership#0::}"
+if [[ $membership != 0::/* || $membership == 0::/ ||
+      $(cat -- "$cgroup/memory.high" 2>/dev/null) != "$2" ||
+      $(cat -- "$cgroup/memory.max" 2>/dev/null) != "$3" ]]; then
+    printf '%s\n' 'sync-main: staged build requires active cgroup v2 memory limits' >&2
+    exit 1
+fi
+# Keep compiler subprocesses inside this scope instead of using a shared server.
+export RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=
+exec just _install-cli "$1"
+BUILD
     replacement=$(mktemp -- "$bin_dir/.hymt.XXXXXXXX")
     install -m 700 -- "$stage/bin/hymt" "$replacement"
     has_revision "$replacement" || fail "staged binary reports the wrong revision"
