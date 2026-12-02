@@ -7,11 +7,38 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 const MASK: &str = "〔待翻译片段〕";
 const BACKGROUND_HEADER: &str = "〖背景信息〗";
 const SOURCE_HEADER: &str = "〖待翻译文本〗";
-pub(super) const MAX_CONTEXT_SIDE_BYTES: usize = 192;
+const MAX_CONTEXT_SIDE_BYTES: usize = 192;
 const OPAQUE_URL: char = '\0';
 
+/// Return source-ordered ranges of short literal inline-link labels.
+pub(super) fn literal_label_ranges(
+    source: &str,
+    events: &[(Event<'_>, Range<usize>)],
+) -> Vec<Range<usize>> {
+    events
+        .windows(3)
+        .filter_map(|events| match events {
+            [(
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    ..
+                }),
+                _,
+            ), (Event::Text(text), range), (Event::End(TagEnd::Link), _)]
+                if !text.is_empty()
+                    && text.len() <= MAX_CONTEXT_SIDE_BYTES
+                    && text.trim() == text.as_ref()
+                    && source.get(range.clone()) == Some(text.as_ref()) =>
+            {
+                Some(range.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Prepare contextual prompts for isolated literal inline-link labels in over-budget paragraphs.
-/// Isolated gaps are sorted by their absolute source start and do not overlap.
+/// Isolated gaps are literal label ranges sorted by absolute source start and do not overlap.
 pub(super) fn link_prompts(
     source: &str,
     source_urls: &[Range<usize>],
@@ -22,13 +49,12 @@ pub(super) fn link_prompts(
     if isolated_gaps.is_empty() {
         return Ok(prompts);
     }
-    let mut events = Parser::new(source).into_offset_iter().peekable();
     let mut prose = String::new();
     let mut labels = Vec::new();
     let mut in_paragraph = false;
     let mut opened_link = None;
     let mut depth = 0;
-    while let Some((event, range)) = events.next() {
+    for (event, range) in Parser::new(source).into_offset_iter() {
         match &event {
             Event::Start(Tag::Paragraph) if depth == 0 => {
                 let first = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
@@ -75,13 +101,7 @@ pub(super) fn link_prompts(
                 }
                 let start = prose.len();
                 prose.push_str(text);
-                if opened_link == Some(LinkType::Inline)
-                    && matches!(events.peek(), Some((Event::End(TagEnd::Link), _)))
-                    && !text.is_empty()
-                    && text.len() <= MAX_CONTEXT_SIDE_BYTES
-                    && text.trim() == text.as_ref()
-                    && literal
-                {
+                if opened_link == Some(LinkType::Inline) {
                     let index = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
                     if let Some((_, section)) =
                         isolated_gaps.get(index).filter(|(gap, _)| *gap == range)
@@ -159,11 +179,10 @@ mod tests {
     use super::*;
 
     fn projected_prompts(source: &str) -> HashMap<usize, String> {
-        let gaps: Vec<_> = Parser::new(source)
-            .into_offset_iter()
-            .filter_map(|(event, range)| {
-                matches!(event, Event::Text(_)).then(|| (range.clone(), range.start))
-            })
+        let events: Vec<_> = Parser::new(source).into_offset_iter().collect();
+        let gaps: Vec<_> = literal_label_ranges(source, &events)
+            .into_iter()
+            .map(|range| (range.clone(), range.start))
             .collect();
         let urls = hymt_core::completeness::preserved_url_ranges(source);
         link_prompts(source, &urls, &gaps, |_| Ok(true)).unwrap()

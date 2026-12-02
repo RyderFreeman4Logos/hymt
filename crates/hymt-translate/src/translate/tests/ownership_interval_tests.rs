@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 
 thread_local! {
-    static VISITS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+    static VISITS: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
 }
 
 pub(in super::super) fn visit(kind: usize) {
@@ -13,8 +13,8 @@ pub(in super::super) fn visit(kind: usize) {
     });
 }
 
-fn counted<T>(run: impl FnOnce() -> T) -> (T, [usize; 4]) {
-    VISITS.with(|counts| counts.set([0; 4]));
+fn counted<T>(run: impl FnOnce() -> T) -> (T, [usize; 5]) {
+    VISITS.with(|counts| counts.set([0; 5]));
     let result = run();
     (result, VISITS.with(Cell::get))
 }
@@ -27,6 +27,44 @@ fn contextual_label_fixture_segmenter() -> Segmenter {
     )
     .unwrap();
     Segmenter::new(Some(tokenizer)).unwrap()
+}
+
+#[test]
+fn link_context_budget_skips_oversized_emphasis_without_a_link() {
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let segmenter = contextual_label_fixture_segmenter();
+    let opts = PromptOpts::default();
+    let budget = FinalRequestBudgetOptions {
+        target_lang: "zh",
+        template: &TemplateType::Default,
+        prompt_opts: &opts,
+        config: &config,
+        segmenter: &segmenter,
+        profile: ModelProfile::HyMt3_7b,
+        input_capacity: 512,
+    };
+    let padding = "This sentence fills the source budget. ".repeat(40);
+    for (markup, expected) in [("**signal**", 0), ("[signal](/target)", 1)] {
+        let source = format!("{padding}Read the latest {markup}.");
+        let mut document = plan_document_translation(
+            &source,
+            "zh",
+            effective_document_translation_policy(&opts, &config),
+        );
+        assert!(segmenter.count_tokens(&source) > 128);
+        let (prompts, visits) = counted(|| {
+            split_oversized_protected_blocks(
+                &mut document,
+                &segmenter,
+                128,
+                &mut BTreeSet::new(),
+                Some(&budget),
+            )
+            .unwrap()
+        });
+        assert_eq!(visits[4], expected, "{markup}");
+        assert_eq!(prompts.len(), expected, "{markup}");
+    }
 }
 
 #[test]
