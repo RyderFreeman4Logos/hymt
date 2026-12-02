@@ -233,10 +233,10 @@ pub(super) fn split_oversized_protected_blocks(
         .iter()
         .map(|section| section.text.as_str())
         .collect();
-    let context_enabled = wrapped_body_budget.is_some_and(|budget| budget.contextual_link_labels());
-    let (structural_ranges, mut link_prompts) = markdown_structure(&source, context_enabled);
+    let context_budget = wrapped_body_budget.filter(|budget| budget.contextual_link_labels());
+    let (structural_ranges, source_urls) = markdown_structure(&source);
     let structural_ranges = merge_ranges(structural_ranges);
-    let mut section_prompts = HashMap::new();
+    let mut isolated_gaps = Vec::new();
     let mut structural_cursor = 0;
     let mut offset = 0;
     let mut split_sections = Vec::with_capacity(doc_plan.sections.len());
@@ -286,7 +286,6 @@ pub(super) fn split_oversized_protected_blocks(
             continue;
         }
 
-        let mut candidate_prompts = Vec::new();
         let mut pieces: Vec<Range<usize>> = oversized_ranges;
         pieces.extend(structural_ranges);
         let merged = merge_ranges(pieces);
@@ -296,8 +295,10 @@ pub(super) fn split_oversized_protected_blocks(
                 continue;
             }
             if cursor < range.start {
-                if let Some(prompt) = link_prompts.remove(&(start + cursor..start + range.start)) {
-                    candidate_prompts.push((split_sections.len(), prompt));
+                if context_budget.is_some()
+                    && range.start - cursor <= super::markdown_link_context::MAX_CONTEXT_SIDE_BYTES
+                {
+                    isolated_gaps.push((start + cursor..start + range.start, split_sections.len()));
                 }
                 let mut before = section.clone();
                 before.text = section.text[cursor..range.start].to_owned();
@@ -309,14 +310,6 @@ pub(super) fn split_oversized_protected_blocks(
             split_sections.push(protected);
             cursor = range.end;
         }
-        if let Some(budget) = wrapped_body_budget {
-            if !candidate_prompts.is_empty()
-                && (segmenter.count_tokens(&section.text) > max_tokens
-                    || !budget.fits_request(&section.text)?)
-            {
-                section_prompts.extend(candidate_prompts);
-            }
-        }
         if cursor < section.text.len() {
             let mut after = section;
             after.text = after.text[cursor..].to_owned();
@@ -324,7 +317,14 @@ pub(super) fn split_oversized_protected_blocks(
         }
     }
     doc_plan.sections = split_sections;
-    Ok(section_prompts)
+    let Some(budget) = context_budget else {
+        return Ok(HashMap::new());
+    };
+    super::markdown_link_context::link_prompts(&source, &source_urls, &isolated_gaps, |paragraph| {
+        let oversized =
+            segmenter.count_tokens(paragraph) > max_tokens || !budget.fits_request(paragraph)?;
+        Ok(oversized && is_coherent_inline_paragraph(paragraph))
+    })
 }
 
 /// Find the sole literal text leaf when the full document protects exactly its flanks.
@@ -457,10 +457,7 @@ pub(super) fn protected_markdown_block_ranges(text: &str) -> Vec<std::ops::Range
 
 /// Translate literal inline text leaves; keep their complete syntax source-owned.
 /// Parser byte ranges preserve nested delimiters without inventing Markdown grammar.
-fn markdown_structure(
-    text: &str,
-    contextual_links: bool,
-) -> (Vec<Range<usize>>, HashMap<Range<usize>, String>) {
+fn markdown_structure(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let parser = Parser::new(text);
     let mut owned: Vec<_> = parser
         .reference_definitions()
@@ -528,11 +525,6 @@ fn markdown_structure(
     };
     // URLs are identity, including visible URL labels; only adjacent prose translates.
     let source_urls = hymt_core::completeness::preserved_url_ranges(text);
-    let link_prompts = if contextual_links {
-        super::markdown_link_context::link_prompts(text, &events, &source_urls)
-    } else {
-        HashMap::new()
-    };
     for range in &source_urls {
         // Keep punctuation separating the URL from translated adjacent text.
         let left = punctuation_run(range.start).map_or(range.start, |run| run.start);
@@ -651,7 +643,7 @@ fn markdown_structure(
         opaque.push(range);
     }
     exclude_opaque(&mut editable, opaque);
-    (owned_gaps(text, owned, &editable), link_prompts)
+    (owned_gaps(text, owned, &editable), source_urls)
 }
 
 fn exclude_opaque(editable: &mut Vec<Range<usize>>, mut opaque: Vec<Range<usize>>) {
@@ -758,7 +750,7 @@ mod document_proof_tests {
         let source = format!("[label][id]\n\n[id]: ../first \"Title\"\n{hidden}");
         let start = source.find(hidden).unwrap();
         let end = start + hidden.len();
-        assert!(markdown_structure(&source, false)
+        assert!(markdown_structure(&source)
             .0
             .iter()
             .any(|range| range.start <= start && end <= range.end));

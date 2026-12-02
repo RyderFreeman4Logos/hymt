@@ -1,29 +1,43 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
+use anyhow::Result;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 const MASK: &str = "〔待翻译片段〕";
 const BACKGROUND_HEADER: &str = "〖背景信息〗";
 const SOURCE_HEADER: &str = "〖待翻译文本〗";
-const MAX_CONTEXT_SIDE_BYTES: usize = 192;
+pub(super) const MAX_CONTEXT_SIDE_BYTES: usize = 192;
 const OPAQUE_URL: char = '\0';
 
-/// Index contextual prompts by the original byte range of a literal inline-link label.
+/// Prepare contextual prompts for isolated literal inline-link labels in over-budget paragraphs.
+/// Isolated gaps are sorted by their absolute source start and do not overlap.
 pub(super) fn link_prompts(
     source: &str,
-    events: &[(Event<'_>, Range<usize>)],
     source_urls: &[Range<usize>],
-) -> HashMap<Range<usize>, String> {
+    isolated_gaps: &[(Range<usize>, usize)],
+    mut eligible_paragraph: impl FnMut(&str) -> Result<bool>,
+) -> Result<HashMap<usize, String>> {
     let mut prompts = HashMap::new();
+    if isolated_gaps.is_empty() {
+        return Ok(prompts);
+    }
+    let mut events = Parser::new(source).into_offset_iter().peekable();
     let mut prose = String::new();
     let mut labels = Vec::new();
     let mut in_paragraph = false;
     let mut opened_link = None;
-    for (index, (event, range)) in events.iter().enumerate() {
-        match event {
-            Event::Start(Tag::Paragraph) => in_paragraph = true,
-            Event::End(TagEnd::Paragraph) => {
+    let mut depth = 0;
+    while let Some((event, range)) = events.next() {
+        match &event {
+            Event::Start(Tag::Paragraph) if depth == 0 => {
+                let first = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
+                in_paragraph = isolated_gaps
+                    .get(first)
+                    .is_some_and(|(gap, _)| gap.end <= range.end)
+                    && eligible_paragraph(&source[range])?;
+            }
+            Event::End(TagEnd::Paragraph) if in_paragraph => {
                 if !labels.is_empty() {
                     add_sentence_prompts(source, &prose, &mut labels, &mut prompts);
                 }
@@ -62,13 +76,18 @@ pub(super) fn link_prompts(
                 let start = prose.len();
                 prose.push_str(text);
                 if opened_link == Some(LinkType::Inline)
-                    && matches!(events.get(index + 1), Some((Event::End(TagEnd::Link), _)))
+                    && matches!(events.peek(), Some((Event::End(TagEnd::Link), _)))
                     && !text.is_empty()
                     && text.len() <= MAX_CONTEXT_SIDE_BYTES
                     && text.trim() == text.as_ref()
                     && literal
                 {
-                    labels.push((range.clone(), start..prose.len()));
+                    let index = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
+                    if let Some((_, section)) =
+                        isolated_gaps.get(index).filter(|(gap, _)| *gap == range)
+                    {
+                        labels.push((range, start..prose.len(), *section));
+                    }
                 }
             }
             Event::Code(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak
@@ -78,21 +97,26 @@ pub(super) fn link_prompts(
             }
             _ => {}
         }
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
         opened_link = match event {
-            Event::Start(Tag::Link { link_type, .. }) => Some(*link_type),
+            Event::Start(Tag::Link { link_type, .. }) => Some(link_type),
             _ => None,
         };
     }
-    prompts
+    Ok(prompts)
 }
 
 fn add_sentence_prompts(
     source: &str,
     prose: &str,
-    labels: &mut Vec<(Range<usize>, Range<usize>)>,
-    prompts: &mut HashMap<Range<usize>, String>,
+    labels: &mut Vec<(Range<usize>, Range<usize>, usize)>,
+    prompts: &mut HashMap<usize, String>,
 ) {
-    for (source_range, label) in labels.drain(..) {
+    for (source_range, label, section) in labels.drain(..) {
         let start = prose.ceil_char_boundary(label.start.saturating_sub(MAX_CONTEXT_SIDE_BYTES));
         let end = prose.floor_char_boundary(prose.len().min(label.end + MAX_CONTEXT_SIDE_BYTES));
         // Abbreviation scanning depends on how much text precedes each period.
@@ -126,19 +150,23 @@ fn add_sentence_prompts(
         let prompt = format!(
             "{BACKGROUND_HEADER}\n{background}\n请结合背景信息将以下文本翻译为中文。只输出待翻译文本的译文。\n{SOURCE_HEADER}\n{label}"
         );
-        prompts.insert(source_range, prompt);
+        prompts.insert(section, prompt);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulldown_cmark::Parser;
 
-    fn projected_prompts(source: &str) -> HashMap<Range<usize>, String> {
-        let events: Vec<_> = Parser::new(source).into_offset_iter().collect();
+    fn projected_prompts(source: &str) -> HashMap<usize, String> {
+        let gaps: Vec<_> = Parser::new(source)
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                matches!(event, Event::Text(_)).then(|| (range.clone(), range.start))
+            })
+            .collect();
         let urls = hymt_core::completeness::preserved_url_ranges(source);
-        link_prompts(source, &events, &urls)
+        link_prompts(source, &urls, &gaps, |_| Ok(true)).unwrap()
     }
 
     #[test]
@@ -163,6 +191,26 @@ mod tests {
     }
 
     #[test]
+    fn checks_the_budget_only_for_paragraphs_with_an_isolated_gap() {
+        let source = "Read [x](/d) and [y](/e).\n\nRead this [label](/selected).";
+        let start = source.find("label").unwrap();
+        let mut checked = 0;
+        let prompts = link_prompts(
+            source,
+            &[],
+            &[(start..start + "label".len(), 0)],
+            |paragraph| {
+                assert_eq!(paragraph, "Read this [label](/selected).");
+                checked += 1;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(checked, 1);
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
     fn dotted_paragraph_uses_a_bounded_utf8_window_and_skips_long_labels() {
         let source = format!(
             "{}漢 remains [charge](/battery).\n\nRead [{}](/long-label) first.",
@@ -171,8 +219,8 @@ mod tests {
         );
         let prompts = projected_prompts(&source);
         assert_eq!(prompts.len(), 1);
-        let (range, prompt) = prompts.iter().next().unwrap();
-        assert_eq!(&source[range.clone()], "charge");
+        let (offset, prompt) = prompts.iter().next().unwrap();
+        assert!(source[*offset..].starts_with("charge"));
         let background = prompt.lines().nth(1).unwrap();
         assert!(background.ends_with("漢 remains 〔待翻译片段〕."));
         assert!(background.len() <= 2 * MAX_CONTEXT_SIDE_BYTES + MASK.len());

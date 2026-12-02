@@ -95,7 +95,13 @@ async fn isolated_over_budget_link_labels_get_context_without_changing_the_plan(
          {padding}The prosecutor amended the criminal [charge](/appeals \"Appeals title\").\n\n\
          {padding}Literal markers 〖待翻译文本〗, 〖背景信息〗 and 〔待翻译片段〕 are near [context](/collision).\n\n\
          {padding}The raw address https://example.test/private is near [opaque](/url-control).\n\n\
-         {CONTROL}"
+         {CONTROL}\n\n\
+         > {padding}The meter reads the remaining [quoted charge](/quoted).\n\n\
+         # {padding}\nThis short paragraph calls it a [short charge](/short).\n\n\
+         Status | Meaning\n--- | ---\nMeter | {padding}The meter reads [table charge](/table).\n\n\
+         {padding}The formula $x$ is near a [math charge](/math).\n\n\
+         {padding}Read [the reference][spec] before checking the [ref charge](/ref).\n\n\
+         [spec]: /spec\n"
     );
     let server = start_capturing_mock_server(vec![
         MockResponse::Json(REPLY.to_owned()),
@@ -142,6 +148,17 @@ async fn isolated_over_budget_link_labels_get_context_without_changing_the_plan(
     assert!(fitted.segments.iter().any(|segment| segment == CONTROL));
     assert!(fitted.segments.iter().any(|segment| segment == "context"));
     assert!(fitted.segments.iter().any(|segment| segment == "opaque"));
+    assert!(fitted
+        .segments
+        .iter()
+        .any(|segment| segment == "quoted charge"));
+    assert!(fitted
+        .segments
+        .iter()
+        .any(|segment| segment == "short charge"));
+    for label in ["table charge", "math charge", "ref charge"] {
+        assert!(fitted.segments.iter().any(|segment| segment == label));
+    }
     assert!(admit_link_prompts(
         &mut fitted,
         &document,
@@ -165,7 +182,15 @@ async fn isolated_over_budget_link_labels_get_context_without_changing_the_plan(
             fitted.segments
         );
     };
-    assert_eq!(prepared.len(), 2);
+    assert_eq!(
+        prepared.len(),
+        2,
+        "unexpected contextual labels: {:?}",
+        prepared
+            .keys()
+            .map(|index| &fitted.segments[*index])
+            .collect::<Vec<_>>()
+    );
     let expected = |background: &str| {
         format!("〖背景信息〗\n{background}\n请结合背景信息将以下文本翻译为中文。只输出待翻译文本的译文。\n〖待翻译文本〗\ncharge")
     };
