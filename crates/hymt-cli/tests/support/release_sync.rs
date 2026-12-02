@@ -7,6 +7,8 @@ use super::{source_root, Fixture};
 const STAGED_CARGO: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" > "$CAPTURE"
+[[ ${SCOPED_INSTALL:-} == 1 ]]
+printf '%s\n' "${RUSTC_WRAPPER-unset}" "${RUSTC_WORKSPACE_WRAPPER-unset}" > "$CAPTURE.wrappers"
 if [[ $INSTALL_MODE == fail ]]; then exit 29; fi
 root=${!#}
 [[ -d $root ]]
@@ -18,6 +20,29 @@ telegram_version=true
 if [[ $INSTALL_MODE == no-telegram ]]; then telegram_version=false; fi
 printf '#!/usr/bin/env bash\ncase "$1" in\n --version) printf "hymt 0.1.0 (git %s)\\n";;\n telegram) [[ "$2" == --help || ( "$2" == --version && %s == true ) ]];;\n *) exit 2;;\nesac\n' "$revision" "$telegram_version" > "$root/bin/hymt"
 chmod 700 "$root/bin/hymt"
+"#;
+
+const SCOPED_BUILD: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 12 && $1 == --user && $2 == --scope && $3 == --quiet ]]
+[[ $4 == --property=MemoryHigh=805306368 && $5 == --property=MemoryMax=3221225472 && $6 == -- ]]
+[[ $7 == bash && $8 == -es && $9 == -- ]]
+touch "$CAPTURE.scope"
+if [[ $INSTALL_MODE == scope-fail ]]; then exit 28; fi
+shift 6
+export SCOPED_INSTALL=1
+exec "$@"
+"#;
+
+const BUILD_CGROUP: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+case ${*: -1} in
+    /proc/self/cgroup) printf '0::/test.scope\n' ;;
+    /sys/fs/cgroup/test.scope/memory.high)
+        [[ $INSTALL_MODE != missing-controller ]] && printf '805306368\n' ;;
+    /sys/fs/cgroup/test.scope/memory.max) printf '3221225472\n' ;;
+    *) exec /usr/bin/cat "$@" ;;
+esac
 "#;
 
 fn executable(path: &Path, contents: &str) {
@@ -71,6 +96,8 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     let bin = fixture.root.join("bin");
     fs::create_dir(&bin).unwrap();
     executable(&bin.join("cargo"), STAGED_CARGO);
+    executable(&bin.join("systemd-run"), SCOPED_BUILD);
+    executable(&bin.join("cat"), BUILD_CGROUP);
     executable(
         &bin.join("uv"),
         "#!/usr/bin/env bash\ntouch \"$CAPTURE.uv\"\n",
@@ -85,6 +112,7 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
         "#!/usr/bin/env bash\nset -eu\n[[ $INSTALL_MODE != unmounted ]]\nexec /usr/bin/mountpoint \"$@\"\n",
     );
     let capture = fixture.root.join("cargo-args");
+    let scope_capture = capture.with_extension("scope");
     let target = fixture.root.join("cargo-target");
     fs::create_dir(&target).unwrap();
     let path = format!("{}:/usr/local/bin:/usr/bin:/bin", bin.display());
@@ -94,6 +122,9 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
         command.env("PATH", &path).env("HOME", &home);
         command.env("CAPTURE", &capture).env("INSTALL_MODE", mode);
         command.env("FIXTURE_TARGET", &target);
+        command.env_remove("SCOPED_INSTALL");
+        command.env("RUSTC_WRAPPER", "parent-rustc-wrapper");
+        command.env("RUSTC_WORKSPACE_WRAPPER", "parent-workspace-wrapper");
         command
     };
 
@@ -121,6 +152,18 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
     assert!(!unmounted.status.success());
     assert!(String::from_utf8_lossy(&unmounted.stderr).contains("the SSD must be mounted"));
     assert!(!capture.exists(), "missing SSD mount cannot reach Cargo");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), old);
+
+    let scope_failed = fixture.output(sync("scope-fail")).await;
+    assert!(!scope_failed.status.success());
+    assert!(scope_capture.exists());
+    assert!(!capture.exists(), "a failed scope cannot reach Cargo");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), old);
+
+    let unbounded = fixture.output(sync("missing-controller")).await;
+    assert!(!unbounded.status.success());
+    assert!(String::from_utf8_lossy(&unbounded.stderr).contains("active cgroup v2 memory limits"));
+    assert!(!capture.exists(), "an unbounded scope cannot reach Cargo");
     assert_eq!(fs::read_to_string(&installed).unwrap(), old);
 
     let failed = fixture.output(sync("fail")).await;
@@ -154,10 +197,16 @@ async fn sync_main_installs_only_the_accepted_cli_and_preserves_the_old_binary_o
         "\n--locked\n--force\n--target-dir\ntarget\n--config\nbuild.build-dir=\"target\"\n--root\n"
     ));
     assert!(args.contains(&format!("{}/hymt-install.", stage_parent.display())));
+    assert_eq!(
+        fs::read_to_string(capture.with_extension("wrappers")).unwrap(),
+        "\n\n"
+    );
     assert_eq!(fs::read_link(home.join("tmp")).unwrap(), stage_parent);
     assert!(!capture.with_extension("uv").exists());
     fs::remove_file(&capture).unwrap();
-    assert!(fixture.output(sync("fail")).await.status.success());
+    fs::remove_file(&scope_capture).unwrap();
+    assert!(fixture.output(sync("scope-fail")).await.status.success());
+    assert!(!scope_capture.exists(), "a current install needs no scope");
     assert!(
         !capture.exists(),
         "an installed accepted revision is a no-op"

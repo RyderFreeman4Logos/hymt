@@ -21,4 +21,5 @@ ExecStart=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c7
 Restart=on-failure
 RestartSec=5
 Environment=CUDA_VISIBLE_DEVICES=0
+Environment=LLAMA_ARG_CACHE_RAM=0
 Environment=LD_LIBRARY_PATH=/home/obj/.local/share/llama-cpp-cuda-074f1f3f730c1d17f34645d62c1859c74bedbdd8/bin

@@ -376,6 +376,8 @@ hymt telegram --regenerate-claim-password
 | `hy-mt3-balanced.service` | Q5_K_M | q8_0 | 16,384 | 2 | 8,192 |
 | `hy-mt3-throughput.service` | Q4_K_M | q4_0 | 32,768 | 4 | 8,192 |
 
+Hy-MT3 单元使用 `LLAMA_ARG_CACHE_RAM=0` 禁用独立的主机内存提示词缓存。各槽处理请求时的 KV 仍在 GPU 上。共享 SQLite 推理缓存由独立服务管理。
+
 按[英文安装说明及 SHA-256 表](README.md#hy-mt3-7b-deployment)获取固定版本的权重并校验，使用该说明中的固定 llama.cpp CUDA 构建。`just install-hy-mt3-services` 安装单元并重新加载 systemd。启动 `hy-mt3-quality.service`，确认健康后启用开机启动，并禁用旧模型的启动单元。如果缓存入口已占用 8401，用 systemd drop-in 让模型监听回环地址，例如 `127.0.0.1:8404`，并让缓存代理使用该上游。
 
 质量模式使用[客户端 TOML 模板](config.hy-mt3.example.toml)和[服务端单元](services/hy-mt3-quality.service)。服务端默认温度为 `0.7`，top-k 为 `20`，top-p 为 `0.6`，重复惩罚为 `1.05`。请求未指定输出上限时，默认最多生成 `4096` token。移除客户端重复的采样设置即可继承服务端默认值。其他量化模式使用各自单元的别名、总上下文和槽数。[腾讯 Hy-MT3 7B 官方建议](https://huggingface.co/tencent/Hy-MT3-7B/blob/main/README_CN.md#推理和部署)
@@ -439,7 +441,7 @@ just pre-push-gate head
 
 随后获取一份独立的完整“main...HEAD”原生审查报告，该报告需显示“通过”状态且无任何可采取行动的问题。将`HYMT_LOCAL_GATE_RECEIPT`设置为该审查环节生成的私有收据路径，将`HYMT_NATIVE_REVIEW_RECEIPT`设置为[原生审查收据格式](#native-review-receipt-format)中规定的独立审查收据路径。Lefthook会将指定的HEAD版本/树结构、范围以及日志/报告内容与实际推送的特征分支更新内容进行比对；对于未发生变化的内容，推送操作不会重新执行相关检查。源代码的更改需要生成新的收据。构建产物存储在私有SSD任务目录`/mnt/ssd/mirror-rootfs/home/obj/tmp/hymt-stop-ai-20261012`中，目前没有基于GitHub Actions的托管工作流。
 
-拉取请求合并后，`just sync-main` 将本地 `main` 快进到刚获取的 `origin/main`，并把该提交对应的版本安装到 `~/.local/bin/hymt`。此命令要求工作区干净。使用锁定依赖构建时，受管的 `target` 链接和私有的 `~/tmp` 暂存目录都必须位于已挂载的 SSD 上。构建或版本校验失败会保留原可执行文件。本地 `main` 已是最新时，此命令也可更新旧的安装版本。上文的源码安装命令使用用户明确选定的检出版本。
+拉取请求合并后，`just sync-main` 将本地 `main` 快进到刚获取的 `origin/main`，并把该提交对应的版本安装到 `~/.local/bin/hymt`。此命令要求工作区干净。重新构建需要把受管的 `target` 链接和私有的 `~/tmp` 暂存目录放在已挂载的 SSD 上，并要求 systemd 用户管理器已获委派 cgroup v2 内存控制器。启动 Cargo 前会核验内存限制，超过 768 MiB 时触发回收和节流，硬上限为 3 GiB。scope 创建、构建或版本校验失败会保留原可执行文件。本地 `main` 已是最新时，此命令也可更新旧的安装版本。上文的源码安装命令使用用户明确选定的检出版本。
 
 ### 原生审核回执格式
 

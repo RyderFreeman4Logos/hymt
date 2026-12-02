@@ -377,6 +377,8 @@ These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 
 
 The units pin [llama.cpp v1.1.0](https://github.com/ggml-org/llama.cpp/tree/074f1f3f730c1d17f34645d62c1859c74bedbdd8). Build CUDA for the target driver and GPU, and provision the versioned executable and libraries at the paths in the units. Verify `llama-server --version` and `--help` against that build. The 8 GiB capacity depends on actual CUDA buffers and other GPU users. Sample NVML and inspect server logs for full GPU offload, per-slot context, cancellation recovery and OOM under concurrent near-limit workloads.
 
+The Hy-MT3 units set `LLAMA_ARG_CACHE_RAM=0` to disable the separate host-RAM prompt cache. Active per-slot KV stays on the GPU. The shared SQLite inference cache is managed by its own service.
+
 Download from [Xylolabs revision `5e67887f`](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/tree/5e67887fe9732e6fd47f90101b5631482b3f2c91). Verify the entire file with `sha256sum` before placing it at the pinned model path in its unit.
 
 | Filename | SHA-256 |
@@ -450,7 +452,7 @@ The fast commit hook checks formatting and locked workspace Clippy. The full gat
 
 Then obtain an independent whole `main...HEAD` native review with PASS and zero actionable findings. Set `HYMT_LOCAL_GATE_RECEIPT` to the gate's printed private receipt path and `HYMT_NATIVE_REVIEW_RECEIPT` to the independent review receipt described in [native review receipt format](#native-review-receipt-format). Lefthook validates their exact HEAD/tree, range, and log/report contents against the actual outgoing feature-branch update; pushing does not rerun unchanged checks. Source changes require fresh receipts. Artifacts use the private SSD task root `/mnt/ssd/mirror-rootfs/home/obj/tmp/hymt-stop-ai-20261012`; there is no hosted GitHub Actions workflow.
 
-After the pull request is merged, `just sync-main` fast-forwards the local `main` to the fetched `origin/main` and installs that exact revision at `~/.local/bin/hymt`. It requires a clean checkout. For a locked build, it requires the managed `target` link and private `~/tmp` staging directory on the mounted SSD. A build or revision-check failure leaves the previous executable in place. The command also repairs a stale installation when `main` is already up to date. The source installation commands above install the checkout explicitly selected by the user.
+After the pull request is merged, `just sync-main` fast-forwards the local `main` to the fetched `origin/main` and installs that exact revision at `~/.local/bin/hymt`. It requires a clean checkout. A rebuild needs the managed `target` link and private `~/tmp` staging directory on the mounted SSD, plus a systemd user manager with the delegated cgroup v2 memory controller. The build verifies its memory limits before launching Cargo: reclaim and throttling above 768 MiB, with a 3 GiB hard cap. A scope, build, or revision-check failure leaves the previous executable in place. The command also repairs a stale installation when `main` is already up to date. The source installation commands above install the checkout explicitly selected by the user.
 
 ### Native review receipt format
 
