@@ -19,8 +19,8 @@ use hymt_segment::Segmenter;
 
 use crate::doc_translate::{build_output_path, target_lang_path_suffix};
 use crate::translate::{
-    effective_document_translation_policy, plan_translation, segment_cache_hash,
-    template_options_hash, translate_text, write_translation_output, TranslationCtx,
+    effective_document_translation_policy, plan_translation, template_options_hash, translate_text,
+    write_translation_output, TranslationCtx,
 };
 
 // Supported source file extensions
@@ -276,11 +276,7 @@ pub async fn build_batch_plan(
         .with_context(|| format!("planning {}", path.display()))?;
 
         // Count how many segments are already cached
-        let seg_hashes: Vec<String> = plan
-            .segments
-            .iter()
-            .map(|s| segment_cache_hash(s))
-            .collect();
+        let seg_hashes = plan.segment_cache_hashes();
         let hash_refs: Vec<&str> = seg_hashes.iter().map(|s| s.as_str()).collect();
         let cached_set = if cache_enabled && !client.app_cache_refresh() {
             history
@@ -441,6 +437,7 @@ pub async fn run_batch_translation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::segment_cache_hash;
 
     use hymt_cache::history::SegmentCacheScope;
     use tempfile::TempDir;

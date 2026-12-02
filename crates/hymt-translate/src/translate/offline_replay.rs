@@ -61,8 +61,9 @@ pub(super) fn request_plan_digest(
         "original_paragraphs": format!("{:?}", plan.original_paragraphs),
         "coherent_paragraphs": plan.coherent_paragraphs,
     }))?);
-    for segment in &plan.segments {
-        let prompt = build_prompt(segment, target, template, opts)?;
+    for (index, segment) in plan.segments.iter().enumerate() {
+        let prompt =
+            render_segment_prompt(segment, plan.prepared_prompt(index), target, template, opts)?;
         bind(segment.as_bytes());
         bind(prompt.as_bytes());
         // Output buffering never changes the inference request.

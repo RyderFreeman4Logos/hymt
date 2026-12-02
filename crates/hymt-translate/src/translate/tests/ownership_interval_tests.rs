@@ -19,6 +19,213 @@ fn counted<T>(run: impl FnOnce() -> T) -> (T, [usize; 4]) {
     (result, VISITS.with(Cell::get))
 }
 
+fn contextual_label_fixture_segmenter() -> Segmenter {
+    let tokenizer = temp_path("contextual-label-tokenizer.json");
+    std::fs::write(
+        &tokenizer,
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    Segmenter::new(Some(tokenizer)).unwrap()
+}
+
+#[test]
+fn link_is_already_isolated_when_retry_reserve_exceeds_the_prompt_budget() {
+    let source = "The battery meter reads the remaining [charge](https://example.test/a-b-c-d-e-f-g-h-i-j-k).\n";
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let opts = PromptOpts::default();
+    let template = TemplateType::Default;
+    let segmenter = contextual_label_fixture_segmenter();
+    let profile = ModelProfile::HyMt3_7b;
+    let exact_count = |prompt: &str| count_final_request(profile, &segmenter, prompt).tokens;
+    let initial = build_prompt(source, "zh", &template, &opts).unwrap();
+    let retry = prompt_for_budget(source, "zh", &template, &opts, &config).unwrap();
+    assert!(retry.contains("https://example.test/a-b-c-d-e-f-g-h-i-j-k"));
+    let input_capacity = exact_count(&retry) - 1;
+    assert!(exact_count(&initial) <= input_capacity);
+    assert!(input_capacity < exact_count(&retry));
+    let overhead = prompt_for_budget("", "zh", &template, &opts, &config).unwrap();
+    let source_cap = input_capacity - exact_count(&overhead);
+    assert!(segmenter.count_tokens(source) <= source_cap);
+    let options = FinalRequestBudgetOptions {
+        target_lang: "zh",
+        template: &template,
+        prompt_opts: &opts,
+        config: &config,
+        segmenter: &segmenter,
+        profile,
+        input_capacity,
+    };
+    let mut document = plan_document_translation(
+        source,
+        "zh",
+        effective_document_translation_policy(&opts, &config),
+    );
+    let mut coherent = coherent_paragraph_sections(&document, &options, source_cap, false).unwrap();
+    assert!(coherent.is_empty());
+    let (segments, indexes, groups, prompts) = segment_document_plan(
+        &mut document,
+        &segmenter,
+        source_cap,
+        &mut coherent,
+        Some(&options),
+    )
+    .unwrap();
+    assert!(segments.iter().any(|segment| segment == "charge"));
+    let mut fitted =
+        fit_segments_to_final_request_budget(segments, indexes, groups, &options).unwrap();
+    let prepared = admit_link_prompts(&mut fitted, &document, prompts, &options);
+    let (index, prompt) = prepared.iter().next().unwrap();
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(fitted.segments[*index], "charge");
+    assert!(prompt.contains("The battery meter reads the remaining 〔待翻译片段〕."));
+    assert!(!prompt.contains("example.test"));
+    assert!(fitted.segment_input_tokens[*index] <= input_capacity);
+}
+
+#[tokio::test]
+async fn isolated_over_budget_link_labels_get_context_without_changing_the_plan() {
+    const CONTROL: &str = "Read [the report](/report) before **the next review**.\n";
+    const FIRST: &str = "The battery meter reads the remaining 〔待翻译片段〕.";
+    const SECOND: &str = "The prosecutor amended the criminal 〔待翻译片段〕.";
+    const REPLY: &str = "电量";
+    let padding = "This complete sentence adds source tokens for the oversize test. ".repeat(72);
+    let source = format!(
+        "{padding}The battery meter reads the remaining [charge](/battery \"Battery title\").\n\n\
+         {padding}The prosecutor amended the criminal [charge](/appeals \"Appeals title\").\n\n\
+         {padding}Literal markers 〖待翻译文本〗, 〖背景信息〗 and 〔待翻译片段〕 are near [context](/collision).\n\n\
+         {padding}The raw address https://example.test/private is near [opaque](/url-control).\n\n\
+         {CONTROL}"
+    );
+    let server = start_capturing_mock_server(vec![
+        MockResponse::Json(REPLY.to_owned()),
+        MockResponse::Sse(vec![REPLY.to_owned()]),
+    ])
+    .await;
+    let config = make_protected_block_config(&server.endpoint_url);
+    let opts = PromptOpts::default();
+    let template = TemplateType::Default;
+    let segmenter = contextual_label_fixture_segmenter();
+    let mut baseline =
+        plan_translation(&source, "zh", &config, &segmenter, &template, &opts).unwrap();
+    assert!(baseline.prepared_link_prompts.is_empty());
+    let plain_hashes = baseline.segment_cache_hashes();
+    let mut document = plan_document_translation(
+        &source,
+        "zh",
+        effective_document_translation_policy(&opts, &config),
+    );
+    let options = FinalRequestBudgetOptions {
+        target_lang: "zh",
+        template: &template,
+        prompt_opts: &opts,
+        config: &config,
+        segmenter: &segmenter,
+        profile: ModelProfile::HyMt3_7b,
+        input_capacity: baseline.token_budget.input_capacity_tokens,
+    };
+    let source_cap = baseline.available_source_tokens;
+    let mut coherent = coherent_paragraph_sections(&document, &options, source_cap, false).unwrap();
+    let (segments, indexes, groups, prompts) = segment_document_plan(
+        &mut document,
+        &segmenter,
+        source_cap,
+        &mut coherent,
+        Some(&options),
+    )
+    .unwrap();
+    let mut fitted =
+        fit_segments_to_final_request_budget(segments, indexes, groups, &options).unwrap();
+    assert_eq!(fitted.segments, baseline.segments);
+    assert_eq!(fitted.groups, baseline.segment_section_groups);
+    assert_eq!(baseline.reconstruct(&baseline.segments), source);
+    assert!(fitted.segments.iter().any(|segment| segment == CONTROL));
+    assert!(fitted.segments.iter().any(|segment| segment == "context"));
+    assert!(fitted.segments.iter().any(|segment| segment == "opaque"));
+    assert!(admit_link_prompts(
+        &mut fitted,
+        &document,
+        prompts.clone(),
+        &FinalRequestBudgetOptions {
+            input_capacity: 1,
+            ..options
+        },
+    )
+    .is_empty());
+    let prepared = admit_link_prompts(&mut fitted, &document, prompts, &options);
+    let indices = fitted
+        .segments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, segment)| (segment == "charge").then_some(index))
+        .collect::<Vec<_>>();
+    let [first, second] = indices.as_slice() else {
+        panic!(
+            "expected two already isolated charges: {:?}",
+            fitted.segments
+        );
+    };
+    assert_eq!(prepared.len(), 2);
+    let expected = |background: &str| {
+        format!("〖背景信息〗\n{background}\n请结合背景信息将以下文本翻译为中文。只输出待翻译文本的译文。\n〖待翻译文本〗\ncharge")
+    };
+    assert_eq!(prepared[first], expected(FIRST));
+    assert_eq!(prepared[second], expected(SECOND));
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let baseline_digest =
+        offline_replay::request_plan_digest(&baseline, "zh", &template, &opts, &client).unwrap();
+    baseline.prepared_link_prompts = prepared;
+    assert_ne!(
+        offline_replay::request_plan_digest(&baseline, "zh", &template, &opts, &client).unwrap(),
+        baseline_digest
+    );
+    let contextual_hashes = baseline.segment_cache_hashes();
+    assert_ne!(contextual_hashes[*first], contextual_hashes[*second]);
+    for (index, hash) in contextual_hashes.iter().enumerate() {
+        assert_eq!(
+            hash == &plain_hashes[index],
+            index != *first && index != *second
+        );
+    }
+    let request = || SegmentTranslateRequest {
+        index: *first,
+        client: &client,
+        segment: &baseline.segments[*first],
+        prepared_prompt: baseline.prepared_prompt(*first),
+        target_lang: "zh",
+        template: &template,
+        opts: &opts,
+        config: &config,
+    };
+    assert_eq!(
+        translate_segment_with_completeness(request())
+            .await
+            .unwrap()
+            .text,
+        REPLY
+    );
+    let (events, _receiver) = mpsc::channel(4);
+    assert_eq!(
+        translate_segment_with_completeness_streaming(
+            request(),
+            &StreamEventSink::Immediate(events),
+            StreamOutputMode::Validated,
+            ChunkTiming::new(false),
+        )
+        .await
+        .unwrap()
+        .text,
+        REPLY
+    );
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["messages"][0]["content"], expected(FIRST));
+    }
+}
+
 #[test]
 fn sole_wrapped_markdown_body_uses_owned_flanks() {
     const LINK: &str = "[Read the prior report before the next review.](/docs/prior-report)\n";

@@ -4,6 +4,7 @@ mod split;
 mod tests;
 
 pub use error::SegmentError;
+pub use split::split_sentences;
 
 use std::path::PathBuf;
 
