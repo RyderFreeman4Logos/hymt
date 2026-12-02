@@ -377,6 +377,8 @@ These [systemd user units](services/) use Xylolabs’ unmodified Tencent Hy-MT3 
 
 The units pin [llama.cpp v1.1.0](https://github.com/ggml-org/llama.cpp/tree/074f1f3f730c1d17f34645d62c1859c74bedbdd8). Build CUDA for the target driver and GPU, and provision the versioned executable and libraries at the paths in the units. Verify `llama-server --version` and `--help` against that build. The 8 GiB capacity depends on actual CUDA buffers and other GPU users. Sample NVML and inspect server logs for full GPU offload, per-slot context, cancellation recovery and OOM under concurrent near-limit workloads.
 
+The Hy-MT3 units set `LLAMA_ARG_CACHE_RAM=0` to disable the separate host-RAM prompt cache. Active per-slot KV stays on the GPU. The shared SQLite inference cache is managed by its own service.
+
 Download from [Xylolabs revision `5e67887f`](https://huggingface.co/Xylolabs/Hy-MT3-7B-GGUF/tree/5e67887fe9732e6fd47f90101b5631482b3f2c91). Verify the entire file with `sha256sum` before placing it at the pinned model path in its unit.
 
 | Filename | SHA-256 |
