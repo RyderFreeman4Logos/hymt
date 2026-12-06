@@ -25,6 +25,8 @@ Rust CLI for Hy-MT3 translation with tokenizer-aware segmentation, per-segment c
 
 ## Install
 
+[Agent installation guide](skills/install-hymt/SKILL.md) for client setup, small local models, and automatic startup.
+
 ### Install
 
 ```bash

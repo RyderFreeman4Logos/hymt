@@ -25,6 +25,8 @@
 
 ## 安装
 
+[Agent 安装指南](skills/install-hymt/SKILL.md)涵盖客户端配置、小型本地模型和自动启动。
+
 ### 安装
 
 ```bash
