@@ -437,19 +437,7 @@ impl TranslationClient {
         config.generation_settings()?;
         config.generation_backend()?;
         let concurrency = concurrency.max(1);
-        let timeout_secs = config.timeout();
-        let timeout = if timeout_secs.is_finite() && timeout_secs > 0.0 {
-            Duration::from_secs_f64(timeout_secs.min(86_400.0))
-        } else {
-            Duration::from_secs(300)
-        };
-        let mut builder = reqwest::Client::builder().timeout(timeout);
-        if config.named_profile().is_some() {
-            builder = builder
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy();
-        }
-        let http = builder.build()?;
+        let http = Self::http_client(&config)?;
         Ok(Self {
             cache_bypass: false,
             app_cache_refresh: false,
@@ -462,6 +450,22 @@ impl TranslationClient {
                 runtime_cache: Mutex::new(None),
             }),
         })
+    }
+
+    fn http_client(config: &HotConfig) -> Result<reqwest::Client, ClientError> {
+        let timeout_secs = config.timeout();
+        let timeout = if timeout_secs.is_finite() && timeout_secs > 0.0 {
+            Duration::from_secs_f64(timeout_secs.min(86_400.0))
+        } else {
+            Duration::from_secs(300)
+        };
+        let mut builder = reqwest::Client::builder().timeout(timeout);
+        if config.named_profile().is_some() {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy();
+        }
+        Ok(builder.build()?)
     }
 
     /// Effective request concurrency baked into this client at construction.
@@ -501,23 +505,30 @@ impl TranslationClient {
         self.deferred_preflight
     }
 
-    /// Bind a detached invocation configuration to the existing HTTP pool and limit.
+    /// Bind an invocation configuration while retaining the existing concurrency limit.
+    /// Named configs reuse transport and preflight cache within the same selection.
     pub fn with_config(&self, config: HotConfig) -> Result<Self, ClientError> {
         config.generation_settings()?;
         config.generation_backend()?;
-        let runtime_cache = self
-            .inner
-            .runtime_cache
-            .lock()
-            .ok()
-            .and_then(|entry| entry.clone());
+        let (http, runtime_cache) = if config.shares_named_selection(&self.inner.config) {
+            (
+                self.inner.http.clone(),
+                self.inner
+                    .runtime_cache
+                    .lock()
+                    .ok()
+                    .and_then(|entry| entry.clone()),
+            )
+        } else {
+            (Self::http_client(&config)?, None)
+        };
         Ok(Self {
             cache_bypass: self.cache_bypass,
             app_cache_refresh: self.app_cache_refresh,
             deferred_preflight: self.deferred_preflight,
             inner: Arc::new(Inner {
                 config,
-                http: self.inner.http.clone(),
+                http,
                 semaphore: Arc::clone(&self.inner.semaphore),
                 concurrency: self.inner.concurrency,
                 runtime_cache: Mutex::new(runtime_cache),
@@ -1178,13 +1189,24 @@ impl TranslationClient {
 
     // ── Private helpers ────────────────────────────────────────────────────────
 
-    /// Exact adapter-produced request body, without headers or credentials.
-    /// Used to bind retained local output to the current request implementation.
+    /// Canonical adapter request body used to bind retained local output and plan identity.
+    /// Credentials, headers and per-attempt cache controls are excluded.
     pub fn request_bytes(&self, prompt: &str, stream: bool) -> Result<Vec<u8>, ClientError> {
-        Ok(serde_json::to_vec(&self.build_payload(prompt, stream)?)?)
+        Ok(serde_json::to_vec(
+            &self.build_payload_with_cache_policy(prompt, stream, false)?,
+        )?)
     }
 
     fn build_payload(&self, prompt: &str, stream: bool) -> Result<ChatPayload, ClientError> {
+        self.build_payload_with_cache_policy(prompt, stream, self.cache_bypass)
+    }
+
+    fn build_payload_with_cache_policy(
+        &self,
+        prompt: &str,
+        stream: bool,
+        cache_bypass: bool,
+    ) -> Result<ChatPayload, ClientError> {
         let cfg = &self.inner.config;
         let backend = cfg.generation_backend()?;
         if let Some(effort) = cfg.reasoning_effort() {
@@ -1193,6 +1215,7 @@ impl TranslationClient {
                 cfg.model(),
                 cfg.resolved_max_output_tokens(),
                 effort,
+                cache_bypass,
             )));
         }
         let general = cfg.is_general_translation();

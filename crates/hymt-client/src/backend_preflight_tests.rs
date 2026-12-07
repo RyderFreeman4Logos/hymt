@@ -23,6 +23,119 @@ fn config_for(endpoint: &str, strict: bool) -> HotConfig {
     HotConfig::from_path(&path).expect("load config fixture")
 }
 
+fn profile_rebind_fixture(
+    path: &std::path::Path,
+    address: std::net::SocketAddr,
+) -> (HotConfig, HotConfig) {
+    std::fs::write(
+        path,
+        format!(
+            r#"
+[endpoint]
+url = "http://{address}/v1"
+model = "default-model"
+backend = "openai_compatible"
+
+[profiles.local.endpoint]
+url = "http://{address}/v1"
+model = "named-model"
+backend = "openai_compatible"
+
+[profiles.local.backend]
+per_request_context = 8192
+
+[profiles.local.translation]
+max_output_tokens = 1024
+strict_backend_preflight = true
+max_retries = 0
+"#
+        ),
+    )
+    .unwrap();
+    (
+        HotConfig::from_path(path).unwrap(),
+        HotConfig::named_from_path(path, "local").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn rebinding_named_profile_disables_ordinary_redirect_policy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ordinary, named) = profile_rebind_fixture(&fixture.path().join("config.toml"), address);
+    let client = TranslationClient::new(ordinary).unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            if request.starts_with("GET /v1/models ") {
+                socket
+                    .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                assert!(request.starts_with("GET /redirected "), "{request}");
+                respond_json(&mut socket, "{}").await;
+            }
+        }
+    });
+    let url = format!("http://{address}/v1/models");
+    let status = |http: reqwest::Client| {
+        let url = url.clone();
+        async move { http.get(url).send().await.unwrap().status() }
+    };
+    assert_eq!(status(client.inner.http.clone()).await, 200);
+    let rebound = client.with_config(named).unwrap();
+    assert_eq!(status(rebound.inner.http.clone()).await, 307);
+    server.abort();
+}
+
+#[tokio::test]
+async fn rebinding_named_profile_rediscovers_runtime() {
+    let fixture = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ordinary, named) = profile_rebind_fixture(&fixture.path().join("config.toml"), address);
+    let client = TranslationClient::with_concurrency(ordinary, 2)
+        .unwrap()
+        .with_cache_bypass(true);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_http_request(&mut socket)
+                .await
+                .starts_with("GET /v1/models "));
+            respond_json(
+                &mut socket,
+                r#"{"data":[{"id":"default-model"},{"id":"named-model"}]}"#,
+            )
+            .await;
+        }
+    });
+    let before = client.preflight_backend().await.unwrap();
+    assert_eq!(
+        before.runtime.served_model.as_deref(),
+        Some("default-model")
+    );
+    let rebound = client.with_config(named).unwrap();
+    assert!(Arc::ptr_eq(
+        &rebound.inner.semaphore,
+        &client.inner.semaphore
+    ));
+    assert!(rebound.cache_bypass);
+    let after = rebound.preflight_backend().await.unwrap();
+    assert_eq!(after.runtime.served_model.as_deref(), Some("named-model"));
+    let same_selection = rebound
+        .with_config(rebound.inner.config.detached_snapshot())
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        same_selection.preflight_backend().await.unwrap().runtime,
+        after.runtime
+    );
+}
+
 async fn respond(listener: TcpListener, bodies: Vec<&'static str>) {
     for body in bodies {
         let (mut socket, _) = listener.accept().await.expect("accept props request");

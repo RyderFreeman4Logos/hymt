@@ -688,6 +688,14 @@ fn plan_translation_input(
 ) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
     language_spec_for_profile(target_lang, profile)?;
+    let general = config.is_general_translation();
+    let byte_segmenter;
+    let segmenter = if general {
+        byte_segmenter = Segmenter::byte_counting();
+        &byte_segmenter
+    } else {
+        segmenter
+    };
     let counting_profile = if profile == ModelProfile::HyMt3_7b
         && (segmenter.tokenizer_identity() != profile.tokenizer_sha256()
             || !config
@@ -702,12 +710,7 @@ fn plan_translation_input(
     let max_output = config.resolved_max_output_tokens() as usize;
     let input_capacity = per_request_context.saturating_sub(max_output);
     let overhead_prompt = prompt_for_budget("", target_lang, template, opts, config)?;
-    let overhead = count_final_request(
-        counting_profile,
-        segmenter,
-        &overhead_prompt,
-        config.is_general_translation(),
-    );
+    let overhead = count_final_request(counting_profile, segmenter, &overhead_prompt, general);
     reject_approximate_budget_if_strict(overhead.source, config)?;
 
     let base_budget = input_capacity.saturating_sub(overhead.tokens);
@@ -1076,6 +1079,7 @@ fn fit_segments_to_final_request_budget(
         used_approximate: false,
     };
 
+    let general = options.config.is_general_translation();
     for ((segment, index), group) in segments.into_iter().zip(indexes).zip(groups) {
         let mut pending = vec![segment];
         while let Some(segment) = pending.pop() {
@@ -1086,12 +1090,8 @@ fn fit_segments_to_final_request_budget(
                 options.prompt_opts,
                 options.config,
             )?;
-            let final_request = count_final_request(
-                options.profile,
-                options.segmenter,
-                &prompt,
-                options.config.is_general_translation(),
-            );
+            let final_request =
+                count_final_request(options.profile, options.segmenter, &prompt, general);
             reject_approximate_budget_if_strict(final_request.source, options.config)?;
             fitted.used_approximate |= final_request.source == TokenCountingSource::Approximate;
             fitted.safety_margin_tokens = fitted
@@ -1111,9 +1111,13 @@ fn fit_segments_to_final_request_budget(
             }
             let source_tokens = options.segmenter.count_tokens(&segment);
             let excess = final_request.tokens.saturating_sub(options.input_capacity);
-            let split_limit = source_tokens
-                .saturating_sub(excess)
-                .min(source_tokens.saturating_sub(1));
+            let mut split_limit = source_tokens.saturating_sub(excess);
+            if general {
+                // JSON escaping can exceed the source byte count. Keep splitting
+                // and recheck the rendered prompt, leaving room for UTF-8 characters.
+                split_limit = split_limit.max(source_tokens / 2).max(4);
+            }
+            let split_limit = split_limit.min(source_tokens.saturating_sub(1));
             if split_limit == 0 {
                 anyhow::bail!(
                     "final request for a segment is {}/{} input tokens after chat-template framing; it cannot be split further",

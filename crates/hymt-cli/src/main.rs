@@ -1378,7 +1378,7 @@ async fn run_translate_stdin(
     let stdin_is_terminal = io::stdin().is_terminal();
     let mut text = String::new();
     io::stdin().read_to_string(&mut text)?;
-    if text.is_empty() {
+    if text.is_empty() && !flags.plan_json {
         // Print help when called with no args and no stdin
         let mut cmd = Cli::command();
         cmd.print_help()?;

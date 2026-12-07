@@ -161,6 +161,8 @@ hymt --profile gb10 -l zh --context '只读上下文' --term 'Example=示例' tr
 
 本地配置使用带端口的本地 IP 和 `/v1` 路径。官方配置仅向固定的 OpenAI HTTPS 地址发送 `OPENAI_API_KEY`，实际翻译使用付费 API。两类配置都使用 Chat Completions。官方配置的 `max_output_tokens` 涵盖可见输出与推理 token，`reasoning_reserve_tokens` 用于规划。通用模型在分词器及聊天模板不可用时采用字符的 UTF-8 字节数估算，严格模式可拒绝估算。
 
+对于 Sol 和 Astra，`--no-cache` 和协议完整性重试使用显式提示词缓存模式，且不设置缓存断点。Sol 和 Astra 的常规请求沿用服务端默认的隐式模式。这两个配置始终发送 `store: false`。[OpenAI Chat Completions 参考](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
 `--plan-json` 离线输出版本为 1 的配置、提示词和翻译计划指纹。`runtime: null` 表示本次离线运行没有服务证据。`hymt --profile NAME backend inspect` 可查询服务公布的模型。测试仅使用离线和回环模拟。真实翻译质量将由 [#253](https://github.com/RyderFreeman4Logos/hymt/issues/253) 评估。
 
 ### Telegram机器人（`[telegram]`)

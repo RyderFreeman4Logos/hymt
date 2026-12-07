@@ -29,8 +29,9 @@ pub(super) fn select(data: &mut toml::Table, name: &str) -> Result<(), CoreError
         data.remove(*section);
     }
     data.extend(selected);
-    let backend = generation_backend_from_toml(data)?;
-    let profile = model_profile_from_toml(data)?;
+    let backend =
+        generation_backend_from_toml(data).map_err(|_| error("invalid endpoint.backend"))?;
+    let profile = model_profile_from_toml(data).map_err(|_| error("invalid endpoint.profile"))?;
     let general = profile.is_generic();
     let endpoint = data
         .get_mut("endpoint")

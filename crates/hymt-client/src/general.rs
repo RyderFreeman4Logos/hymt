@@ -9,6 +9,13 @@ pub(super) struct OpenAiPayload {
     max_completion_tokens: u32,
     reasoning_effort: String,
     store: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<PromptCacheOptions>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PromptCacheOptions {
+    mode: &'static str,
 }
 
 impl OpenAiPayload {
@@ -17,6 +24,7 @@ impl OpenAiPayload {
         model: String,
         max_completion_tokens: u32,
         reasoning_effort: String,
+        cache_bypass: bool,
     ) -> Self {
         Self {
             messages: [
@@ -30,6 +38,8 @@ impl OpenAiPayload {
             max_completion_tokens,
             reasoning_effort,
             store: false,
+            // Explicit mode without cache breakpoints skips provider prompt caching.
+            prompt_cache_options: cache_bypass.then_some(PromptCacheOptions { mode: "explicit" }),
         }
     }
 }
@@ -108,10 +118,20 @@ struct GeneralChoice {
 
 #[derive(Deserialize)]
 struct AssistantMessage {
+    #[serde(default, rename = "role")]
+    _role: MessageRole,
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<serde_json::Value>>,
     function_call: Option<serde_json::Value>,
+}
+
+// Compatible servers may omit the role. When present it must be "assistant".
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MessageRole {
+    #[default]
+    Assistant,
 }
 
 fn completion(
@@ -168,6 +188,39 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
+    fn named_completion_requires_assistant_role_and_present_content() {
+        let parse = |message| {
+            let response = serde_json::from_value(json!({
+                "model": "fixture",
+                "choices": [{"finish_reason": "stop", "message": message}],
+            }))
+            .map_err(|_| ClientError::GeneralProtocol("malformed completion"))?;
+            completion(response, "fixture")
+        };
+        for message in [
+            json!({"role": "assistant", "content": ""}),
+            json!({"content": ""}),
+        ] {
+            let response = parse(message).unwrap();
+            assert_eq!(response.termination, CompletionTermination::Stop);
+            assert!(response.text.is_empty());
+        }
+        for role in [json!("tool"), json!("user"), Value::Null] {
+            assert!(matches!(
+                parse(json!({"role": role, "content": "fixture text"})),
+                Err(ClientError::GeneralProtocol(_))
+            ));
+        }
+        for message in [json!({"role": "assistant"}), json!({"content": null})] {
+            assert!(matches!(parse(message), Err(ClientError::MissingContent)));
+        }
+        assert!(matches!(
+            parse(json!({"role": "assistant", "content": "", "refusal": "fixture"})),
+            Err(ClientError::Refused)
+        ));
+    }
+
+    #[test]
     fn named_openai_wire_contract_sol_and_astra() {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("config.toml");
@@ -214,6 +267,27 @@ reasoning_effort = "{effort}"
                         "reasoning_effort": effort,
                         "store": false,
                     })
+                );
+            }
+            let canonical: Value =
+                serde_json::from_slice(&client.request_bytes(prompt, false).unwrap()).unwrap();
+            for (operator_bypass, retry_bypass) in [(false, false), (true, false), (false, true)] {
+                let attempt = client
+                    .with_cache_bypass(operator_bypass)
+                    .with_cache_bypass(retry_bypass);
+                let mut expected = canonical.clone();
+                if operator_bypass || retry_bypass {
+                    expected["prompt_cache_options"] = json!({"mode": "explicit"});
+                }
+                assert_eq!(
+                    serde_json::to_value(attempt.build_payload(prompt, false).unwrap()).unwrap(),
+                    expected,
+                    "{model}, operator_bypass={operator_bypass}, retry_bypass={retry_bypass}",
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&attempt.request_bytes(prompt, false).unwrap())
+                        .unwrap(),
+                    canonical
                 );
             }
             let response = |reason, message| {

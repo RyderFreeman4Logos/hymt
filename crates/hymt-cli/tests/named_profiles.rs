@@ -120,6 +120,7 @@ fn named_plan_hashes_bind_inputs_and_config_without_disclosing_them() {
     };
     let baseline = run(&[]);
     assert_eq!(baseline, run(&[]));
+    assert_eq!(baseline, run(&["--no-cache"]));
     assert_eq!(baseline["target"], "ja");
     assert_eq!(baseline["budget"]["completion_tokens"], 8192);
     assert_eq!(baseline["budget"]["reasoning_reserve_tokens"], 4096);
@@ -205,4 +206,98 @@ fn named_openai_rejects_unsupported_options_and_missing_credentials() {
     let result = fixture.run(&["--profile", "typo", "Private input."]);
     assert!(!result.status.success(), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stderr).contains("profile is missing"));
+}
+
+#[test]
+fn named_empty_stdin_plan_matches_empty_file() {
+    let fixture = Fixture::new();
+    fixture.configure(&official_profile("gpt-6.2-sol", "low"));
+    std::fs::write(fixture.0.join("empty.txt"), "").unwrap();
+    let stdin = fixture.run(&["--profile", "sol", "--plan-json", "-l", "zh"]);
+    let file = fixture.run(&["--profile", "sol", "--plan-json", "-l", "zh", "empty.txt"]);
+    assert!(stdin.status.success(), "{stdin:?}");
+    assert!(file.status.success(), "{file:?}");
+    let plan: Value = serde_json::from_slice(&stdin.stdout).unwrap();
+    assert_eq!(plan, serde_json::from_slice::<Value>(&file.stdout).unwrap());
+    assert_eq!(plan["schema_version"], 1);
+    assert_eq!(plan["segments"], 0);
+    assert_eq!(plan["budget"]["input_tokens"], serde_json::json!([]));
+    assert!(plan["runtime"].is_null());
+}
+
+#[test]
+fn named_general_plan_splits_source_within_final_budget() {
+    let fixture = Fixture::new();
+    fixture.configure(
+        r#"
+[profiles.local.endpoint]
+backend = "openai_compatible"
+url = "http://127.0.0.1:1/v1"
+model = "local-fixture"
+
+[profiles.local.backend]
+per_request_context = 2066
+
+[profiles.local.translation]
+max_output_tokens = 1000
+"#,
+    );
+    let source = "The morning train crossed the river shortly before the station opened. The evening train stopped outside the station just before it started raining.";
+    let plan = |source| {
+        let result = fixture.run(&[
+            "--profile",
+            "local",
+            "--plan-json",
+            "-l",
+            "zh",
+            "--force-translate-all",
+            source,
+        ]);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let prose = plan(source);
+    assert_eq!(prose["segments"], 2);
+    let escaped = format!(r#"The fixture reads "{}"."#, r"\".repeat(60));
+    let escaped = plan(&escaped);
+    assert!(escaped["segments"].as_u64().unwrap() > 1);
+    for plan in [prose, escaped] {
+        let inputs = plan["budget"]["input_tokens"].as_array().unwrap();
+        assert_eq!(inputs.len() as u64, plan["segments"].as_u64().unwrap());
+        assert!(inputs.iter().all(|input| input.as_u64().unwrap() <= 1066));
+    }
+}
+
+#[test]
+fn named_malformed_endpoint_enums_do_not_echo_values() {
+    let fixture = Fixture::new();
+    let valid = official_profile("gpt-6.2-sol", "low");
+    let mut leaked = Vec::new();
+    for (key, config) in [
+        (
+            "backend",
+            valid.replace(
+                "backend = \"openai\"",
+                r#"backend = { api_key = "SYNTHETIC_ONLY" }"#,
+            ),
+        ),
+        (
+            "profile",
+            valid.replace(
+                "backend = \"openai\"",
+                "backend = \"openai\"\nprofile = { api_key = \"SYNTHETIC_ONLY\" }",
+            ),
+        ),
+    ] {
+        fixture.configure(&config);
+        let result = fixture.run(&["--profile", "sol", "--plan-json", "Fixture."]);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains(&format!("endpoint.{key}")), "{stderr}");
+        if stderr.contains("SYNTHETIC_ONLY") {
+            leaked.push(key);
+        }
+    }
+    assert!(leaked.is_empty(), "unredacted values for {leaked:?}");
 }

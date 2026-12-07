@@ -849,7 +849,7 @@ pub struct HotConfig {
     path: PathBuf,
     state: Arc<RwLock<ConfigState>>,
     detached: bool,
-    named_profile: Option<String>,
+    named_profile: Option<Arc<str>>,
 }
 
 impl HotConfig {
@@ -888,7 +888,7 @@ impl HotConfig {
             path,
             state: Arc::new(RwLock::new(ConfigState::empty())),
             detached: name.is_some(),
-            named_profile: name.map(str::to_owned),
+            named_profile: name.map(Arc::from),
         };
         if name.is_none() {
             cfg.ensure_exists()?;
@@ -999,6 +999,15 @@ impl HotConfig {
     /// Name explicitly selected for this invocation, if any.
     pub fn named_profile(&self) -> Option<&str> {
         self.named_profile.as_deref()
+    }
+
+    /// Whether both configs are ordinary or descend from the same opened named selection.
+    pub fn shares_named_selection(&self, other: &Self) -> bool {
+        match (&self.named_profile, &other.named_profile) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 
     /// Named general translation uses the generic tokenizer path and its own prompt.
