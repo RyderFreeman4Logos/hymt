@@ -71,25 +71,19 @@ impl TranslationClient {
         &self,
         prompt: &str,
     ) -> Result<TranslationCompletion, ClientError> {
-        self.enforce_named_strict_preflight().await?;
         let _permit = self
             .inner
             .semaphore
             .acquire()
             .await
             .map_err(|_| ClientError::SemaphoreClosed)?;
-        let payload = self.build_payload(prompt, false)?;
-        let headers = self.general_headers()?;
-        let url = self.chat_url();
-        let mut budget = RetryBudget::new(self.inner.config.network_max_retries());
+        let client = self.prepare_completion_client().await?;
+        let payload = client.build_payload(prompt, false)?;
+        let headers = client.general_headers()?;
+        let url = client.chat_url();
+        let mut budget = RetryBudget::new(client.inner.config.network_max_retries());
         let (response, _, cold_generation) = retry::json(
-            || {
-                self.inner
-                    .http
-                    .post(&url)
-                    .headers(headers.clone())
-                    .json(&payload)
-            },
+            || client.completion_attempt(&url, &payload, &headers),
             &mut budget,
         )
         .await
@@ -99,7 +93,7 @@ impl TranslationClient {
             ClientError::Json(_) => ClientError::GeneralProtocol("malformed completion"),
             error => error,
         })?;
-        let mut completion = completion(response, &self.inner.config.model())?;
+        let mut completion = completion(response, &client.inner.config.model())?;
         completion.cold_generation = cold_generation;
         Ok(completion)
     }

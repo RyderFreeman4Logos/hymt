@@ -1910,7 +1910,7 @@ async fn prepare_invocation(ctx: &TranslationCtx<'_>) -> Result<(HotConfig, Tran
         };
         preflight.report_warnings();
     }
-    Ok((config, client))
+    Ok((config, client.pin_named_runtime()?))
 }
 
 /// Translate `text` to `target_lang`, caching and translating segments in parallel.
@@ -3820,6 +3820,9 @@ mod tests {
         };
         let headers = std::str::from_utf8(&request[..header_end])
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if headers.starts_with("GET ") {
+            return Ok(request);
+        }
         let content_length = headers
             .lines()
             .find_map(|line| {

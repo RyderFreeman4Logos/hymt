@@ -1,6 +1,7 @@
 use super::*;
 use hymt_core::config::HotConfig;
 use hymt_core::runtime::BackendVerificationStatus;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -170,10 +171,9 @@ async fn named_strict_preflight_refreshes_expired_success_and_failure() {
             }
         });
 
-        let mut old = client.inspect_backend().await.unwrap().runtime;
+        let old = client.inspect_backend().await.unwrap().runtime;
         assert_eq!(old.is_verified(), !permitted);
-        old.observed_at_unix_secs = unix_timestamp_secs() - BACKEND_PREFLIGHT_TTL.as_secs();
-        config.set_backend_runtime_info(old);
+        expire_fixture_observation(&client).await;
         let rebound = client.with_config(config.detached_snapshot()).unwrap();
         let result = rebound.translate_with_completion("fixture source").await;
         if permitted {
@@ -184,6 +184,318 @@ async fn named_strict_preflight_refreshes_expired_success_and_failure() {
             assert_eq!(*requests.lock().unwrap(), [true, true]);
         }
         server.abort();
+    }
+}
+
+// Forward the actual request/socket so the test controls when each reply can arrive.
+struct DispatchFixture {
+    _dir: tempfile::TempDir,
+    config: HotConfig,
+    requests: tokio::sync::mpsc::Receiver<(String, TcpStream)>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl DispatchFixture {
+    async fn new(specialist: bool, max_retries: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let path = dir.path().join("config.toml");
+        let (backend, profile) = if specialist {
+            ("llama_cpp", "hy_mt2_7b")
+        } else {
+            ("openai_compatible", "generic")
+        };
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[profiles.local.endpoint]
+url = "http://{address}/v1"
+backend = "{backend}"
+profile = "{profile}"
+model = "fixture"
+
+[profiles.local.backend]
+total_context = 4096
+per_request_context = 4096
+
+[profiles.local.translation]
+max_output_tokens = 4095
+strict_backend_preflight = true
+max_retries = {max_retries}
+timeout = 90
+"#
+            ),
+        )
+        .unwrap();
+        let config = HotConfig::named_from_path(path, "local").unwrap();
+        let (tx, requests) = tokio::sync::mpsc::channel(8);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request = read_http_request(&mut socket).await;
+                if tx.send((request, socket)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            _dir: dir,
+            config,
+            requests,
+            server,
+        }
+    }
+
+    async fn next(&mut self) -> (String, TcpStream) {
+        tokio::time::timeout(Duration::from_secs(4), self.requests.recv())
+            .await
+            .expect("loopback request deadline")
+            .expect("loopback listener")
+    }
+
+    async fn verify(&mut self, client: &TranslationClient, body: &str) {
+        let (report, ()) = tokio::join!(client.preflight_backend(), async {
+            let (request, mut socket) = self.next().await;
+            assert!(request.starts_with("GET "));
+            respond_json(&mut socket, body).await;
+        });
+        assert!(report.unwrap().runtime.is_verified());
+    }
+}
+
+impl Drop for DispatchFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+const FIXTURE_MODELS: &str = r#"{"data":[{"id":"fixture"}]}"#;
+const OTHER_MODELS: &str = r#"{"data":[{"id":"other"}]}"#;
+const FIXTURE_COMPLETION: &str = r#"{"model":"fixture","choices":[{"finish_reason":"stop","message":{"content":"fixture reply"}}]}"#;
+
+async fn expire_fixture_observation(client: &TranslationClient) {
+    // Age wall-clock evidence while keeping the monotonic refresh slot young.
+    client
+        .inner
+        .named_runtime
+        .as_ref()
+        .unwrap()
+        .age_observation(BACKEND_PREFLIGHT_TTL)
+        .await;
+}
+
+#[tokio::test]
+async fn named_strict_completion_rechecks_after_semaphore_queue() {
+    let mut fixture = DispatchFixture::new(false, 0).await;
+    let client = TranslationClient::with_concurrency(fixture.config.clone(), 1).unwrap();
+    fixture.verify(&client, FIXTURE_MODELS).await;
+    let first = client.clone();
+    let first = tokio::spawn(async move { first.translate("first").await });
+    let (request, mut held_post) = fixture.next().await;
+    assert!(request.starts_with("POST "));
+    let mut queued = std::pin::pin!(client.translate("queued"));
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    expire_fixture_observation(&client).await;
+    respond_json(&mut held_post, FIXTURE_COMPLETION).await;
+    assert_eq!(first.await.unwrap().unwrap(), "fixture reply");
+
+    let (queued, probed) = tokio::join!(queued, async {
+        let (request, mut socket) = fixture.next().await;
+        let probed = request.starts_with("GET /v1/models ");
+        respond_json(
+            &mut socket,
+            if probed {
+                OTHER_MODELS
+            } else {
+                FIXTURE_COMPLETION
+            },
+        )
+        .await;
+        probed
+    });
+    assert!(
+        probed,
+        "queued completion sent a POST with expired evidence: {queued:?}"
+    );
+    assert!(matches!(queued, Err(ClientError::BackendPreflight(_))));
+    assert!(fixture.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn named_strict_refresh_cannot_readmit_old_cache_while_probe_is_pending() {
+    let mut fixture = DispatchFixture::new(false, 0).await;
+    let client = TranslationClient::with_concurrency(fixture.config.clone(), 2).unwrap();
+    fixture.verify(&client, FIXTURE_MODELS).await;
+    expire_fixture_observation(&client).await;
+
+    let refresh = client.clone();
+    let refresh = tokio::spawn(async move { refresh.translate("refresh").await });
+    let (request, mut held_probe) = fixture.next().await;
+    assert!(request.starts_with("GET /v1/models "));
+    let mut competing = std::pin::pin!(client.translate("competing"));
+    std::future::poll_fn(|cx| {
+        assert!(competing.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    respond_json(&mut held_probe, OTHER_MODELS).await;
+    assert!(matches!(
+        refresh.await.unwrap(),
+        Err(ClientError::BackendPreflight(_))
+    ));
+    tokio::select! {
+        result = competing => assert!(matches!(result, Err(ClientError::BackendPreflight(_))), "{result:?}"),
+        (_, _) = fixture.next() => panic!("a competing dispatch escaped the in-flight strict probe"),
+    }
+    assert!(fixture.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn named_strict_retry_rechecks_after_retryable_http_status() {
+    let mut fixture = DispatchFixture::new(false, 1).await;
+    let client = TranslationClient::new(fixture.config.clone()).unwrap();
+    fixture.verify(&client, FIXTURE_MODELS).await;
+    let sending = client.clone();
+    let sending = tokio::spawn(async move { sending.translate("retry").await });
+    let (first, mut socket) = fixture.next().await;
+    assert!(first.starts_with("POST "));
+    expire_fixture_observation(&client).await;
+    socket
+        .write_all(b"HTTP/1.1 503 Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (next, mut socket) = fixture.next().await;
+    let probed = next.starts_with("GET /v1/models ");
+    respond_json(
+        &mut socket,
+        if probed {
+            OTHER_MODELS
+        } else {
+            FIXTURE_COMPLETION
+        },
+    )
+    .await;
+    let result = sending.await.unwrap();
+    assert!(
+        probed,
+        "HTTP retry sent a POST with expired evidence: {result:?}"
+    );
+    assert!(matches!(result, Err(ClientError::BackendPreflight(_))));
+}
+
+#[tokio::test]
+async fn named_strict_stream_recovery_rechecks_after_interrupted_body() {
+    use tokio_stream::StreamExt as _;
+
+    let mut fixture = DispatchFixture::new(true, 1).await;
+    let client = TranslationClient::new(fixture.config.clone()).unwrap();
+    fixture.verify(&client, FIXTURE_PROPS_100).await;
+    let sending = client.clone();
+    let sending = tokio::spawn(async move {
+        let mut events = sending
+            .translate_stream_with_recovery("fixture source")
+            .await?;
+        while let Some(event) = events.next().await {
+            event?;
+        }
+        Ok::<_, ClientError>(())
+    });
+    let (request, mut socket) = fixture.next().await;
+    assert!(request.starts_with("POST "));
+    assert!(request.contains(r#""stream":true"#), "{request}");
+    expire_fixture_observation(&client).await;
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 300\r\nConnection: close\r\n\r\ndata: ").await.unwrap();
+    socket.shutdown().await.unwrap();
+
+    let (request, mut socket) = fixture.next().await;
+    assert!(request.starts_with("GET /props "), "{request}");
+    respond_json(
+        &mut socket,
+        r#"{"model_alias":"other","n_ctx":4096,"n_ctx_per_seq":4096}"#,
+    )
+    .await;
+    assert!(matches!(
+        sending.await.unwrap(),
+        Err(ClientError::BackendPreflight(_))
+    ));
+    assert!(fixture.requests.try_recv().is_err());
+}
+
+const FIXTURE_PROPS_100: &str = r#"{"model_alias":"fixture","n_ctx":4096,"n_ctx_per_seq":4096,"default_generation_settings":{"n_predict":100}}"#;
+const FIXTURE_PROPS_4095: &str = r#"{"model_alias":"fixture","n_ctx":4096,"n_ctx_per_seq":4096,"default_generation_settings":{"n_predict":4095}}"#;
+
+#[tokio::test]
+async fn named_strict_admitted_scope_rejects_changed_generation_cap() {
+    for changed in [true, false] {
+        let mut fixture = DispatchFixture::new(true, 0).await;
+        let client = TranslationClient::new(fixture.config.clone()).unwrap();
+        fixture.verify(&client, FIXTURE_PROPS_100).await;
+        let planned = client.clone().pin_named_runtime().unwrap();
+        let canonical = planned.request_bytes("retry", true).unwrap();
+        let initial = planned.clone();
+        let initial = tokio::spawn(async move { initial.translate_with_completion("first").await });
+        let (request, mut socket) = fixture.next().await;
+        assert!(request.starts_with("POST "));
+        assert!(request.contains(r#""max_tokens":100"#), "{request}");
+        respond_json(
+            &mut socket,
+            r#"{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}"#,
+        )
+        .await;
+        assert_eq!(
+            initial.await.unwrap().unwrap().termination,
+            CompletionTermination::Length
+        );
+
+        expire_fixture_observation(&planned).await;
+        let retry = planned.with_cache_bypass(true);
+        let retry = tokio::spawn(async move { retry.translate_with_completion("retry").await });
+        let (request, mut socket) = fixture.next().await;
+        assert!(request.starts_with("GET /props "));
+        respond_json(
+            &mut socket,
+            if changed {
+                FIXTURE_PROPS_4095
+            } else {
+                FIXTURE_PROPS_100
+            },
+        )
+        .await;
+        let result = if changed {
+            tokio::select! {
+                result = retry => result.unwrap(),
+                (request, _) = fixture.next() => panic!("changed scope dispatched: {request}"),
+            }
+        } else {
+            let (request, mut socket) = fixture.next().await;
+            assert!(request.starts_with("POST "));
+            assert!(request.contains(r#""max_tokens":100"#), "{request}");
+            respond_json(&mut socket, FIXTURE_COMPLETION).await;
+            retry.await.unwrap()
+        };
+        assert_eq!(planned.request_bytes("retry", true).unwrap(), canonical);
+        if changed {
+            assert!(
+                matches!(result, Err(ClientError::NamedRuntimeChanged)),
+                "{result:?}"
+            );
+            let next = client
+                .with_config(fixture.config.detached_snapshot())
+                .unwrap();
+            next.enforce_named_strict_preflight().await.unwrap();
+            let next = next.pin_named_runtime().unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&next.request_bytes("new", true).unwrap()).unwrap();
+            assert_eq!(body["max_tokens"], 4095);
+        } else {
+            assert_eq!(result.unwrap().text, "fixture reply");
+        }
     }
 }
 

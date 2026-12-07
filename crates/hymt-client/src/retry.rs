@@ -1,5 +1,7 @@
 //! One retry budget covers connection establishment and response-body consumption.
 
+use std::future::Future;
+
 use reqwest::{header::HeaderMap, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
@@ -50,12 +52,15 @@ fn retryable_send(error: &reqwest::Error) -> bool {
     error.is_connect() || error.is_timeout() || error.is_request()
 }
 
-pub(super) async fn connect(
-    request: impl Fn() -> RequestBuilder,
+pub(super) async fn connect<F>(
+    request: impl Fn() -> F,
     budget: &mut RetryBudget,
-) -> Result<Response, ClientError> {
+) -> Result<Response, ClientError>
+where
+    F: Future<Output = Result<RequestBuilder, ClientError>>,
+{
     loop {
-        match request().send().await {
+        match request().await?.send().await {
             Ok(response) => {
                 let status = response.status().as_u16();
                 if status < 400 {
@@ -79,10 +84,13 @@ pub(super) async fn connect(
     }
 }
 
-pub(super) async fn json<T: DeserializeOwned>(
-    request: impl Fn() -> RequestBuilder,
+pub(super) async fn json<T: DeserializeOwned, F>(
+    request: impl Fn() -> F,
     budget: &mut RetryBudget,
-) -> Result<(T, HeaderMap, bool), ClientError> {
+) -> Result<(T, HeaderMap, bool), ClientError>
+where
+    F: Future<Output = Result<RequestBuilder, ClientError>>,
+{
     loop {
         let response = connect(&request, budget).await?;
         if !response.status().is_success() {

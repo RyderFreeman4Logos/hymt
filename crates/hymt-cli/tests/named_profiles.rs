@@ -55,6 +55,7 @@ per_request_context = 32768
 [profiles.sol.translation]
 max_output_tokens = 8192
 reasoning_reserve_tokens = 4096
+strict_backend_preflight = true
 "#,
     );
     let result = fixture.run(&["--profile", "sol", "--plan-json", "Private transcript."]);

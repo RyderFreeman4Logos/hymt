@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod general;
 mod retry;
+mod strict_runtime;
 use retry::RetryBudget;
+use strict_runtime::NamedRuntime;
 
 use futures_core::Stream;
 use hymt_core::completeness::CompletionTermination;
@@ -90,6 +92,9 @@ pub enum ClientError {
 
     #[error("strict backend preflight refused translation: {0}")]
     BackendPreflight(String),
+
+    #[error("named backend inference scope changed after planning; start a new translation")]
+    NamedRuntimeChanged,
 
     #[error("configuration changed during backend preflight")]
     ConfigChangedDuringPreflight,
@@ -404,6 +409,7 @@ struct Inner {
     semaphore: Arc<Semaphore>,
     concurrency: usize,
     runtime_cache: Mutex<Option<RuntimeCacheEntry>>,
+    named_runtime: Option<Arc<NamedRuntime>>,
 }
 
 // ── TranslationClient ─────────────────────────────────────────────────────────
@@ -417,6 +423,7 @@ pub struct TranslationClient {
     cache_bypass: bool,
     app_cache_refresh: bool,
     deferred_preflight: bool,
+    pinned_named_runtime: bool,
 }
 
 impl TranslationClient {
@@ -438,16 +445,19 @@ impl TranslationClient {
         config.generation_backend()?;
         let concurrency = concurrency.max(1);
         let http = Self::http_client(&config)?;
+        let named_runtime = NamedRuntime::for_config(&config);
         Ok(Self {
             cache_bypass: false,
             app_cache_refresh: false,
             deferred_preflight: false,
+            pinned_named_runtime: false,
             inner: Arc::new(Inner {
                 config,
                 http,
                 semaphore: Arc::new(Semaphore::new(concurrency)),
                 concurrency,
                 runtime_cache: Mutex::new(None),
+                named_runtime,
             }),
         })
     }
@@ -464,6 +474,10 @@ impl TranslationClient {
             builder = builder
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy();
+            if config.strict_backend_preflight() {
+                // Every replay of a completion must pass the per-attempt admission guard.
+                builder = builder.retry(reqwest::retry::never());
+            }
         }
         Ok(builder.build()?)
     }
@@ -481,6 +495,7 @@ impl TranslationClient {
             cache_bypass: self.cache_bypass || bypass,
             app_cache_refresh: self.app_cache_refresh,
             deferred_preflight: self.deferred_preflight,
+            pinned_named_runtime: self.pinned_named_runtime,
         }
     }
 
@@ -510,7 +525,8 @@ impl TranslationClient {
     pub fn with_config(&self, config: HotConfig) -> Result<Self, ClientError> {
         config.generation_settings()?;
         config.generation_backend()?;
-        let (http, runtime_cache) = if config.shares_named_selection(&self.inner.config) {
+        let same_selection = config.shares_named_selection(&self.inner.config);
+        let (http, runtime_cache) = if same_selection {
             (
                 self.inner.http.clone(),
                 self.inner
@@ -522,16 +538,23 @@ impl TranslationClient {
         } else {
             (Self::http_client(&config)?, None)
         };
+        let named_runtime = if same_selection {
+            self.inner.named_runtime.clone()
+        } else {
+            NamedRuntime::for_config(&config)
+        };
         Ok(Self {
             cache_bypass: self.cache_bypass,
             app_cache_refresh: self.app_cache_refresh,
             deferred_preflight: self.deferred_preflight,
+            pinned_named_runtime: false,
             inner: Arc::new(Inner {
                 config,
                 http,
                 semaphore: Arc::clone(&self.inner.semaphore),
                 concurrency: self.inner.concurrency,
                 runtime_cache: Mutex::new(runtime_cache),
+                named_runtime,
             }),
         })
     }
@@ -549,27 +572,10 @@ impl TranslationClient {
     /// before reuse, including observations recorded by diagnostic inspection.
     /// Returns whether the named strict policy applies.
     pub async fn enforce_named_strict_preflight(&self) -> Result<bool, ClientError> {
-        let config = &self.inner.config;
-        if config.named_profile().is_none() || !config.strict_backend_preflight() {
+        if self.inner.named_runtime.is_none() {
             return Ok(false);
         }
-        match config.backend_runtime_info() {
-            Some(runtime)
-                if unix_timestamp_secs()
-                    .checked_sub(runtime.observed_at_unix_secs)
-                    .is_some_and(|age| age < BACKEND_PREFLIGHT_TTL.as_secs()) =>
-            {
-                let configured = self.configured_backend_info()?;
-                let warnings = self.preflight_warnings(&runtime, &configured)?;
-                self.backend_preflight_report(runtime, warnings, true)?;
-            }
-            Some(_) => {
-                self.refresh_backend_preflight().await?;
-            }
-            None => {
-                self.preflight_backend().await?;
-            }
-        }
+        self.preflight_backend().await?;
         Ok(true)
     }
 
@@ -589,6 +595,11 @@ impl TranslationClient {
         force_refresh: bool,
         enforce_strict: bool,
     ) -> Result<BackendPreflight, ClientError> {
+        if let Some(named) = &self.inner.named_runtime {
+            return self
+                .named_backend_preflight(named, force_refresh, enforce_strict, true)
+                .await;
+        }
         let _ = self.inner.config.maybe_reload();
         let generation = self.inner.config.generation();
         let key = self.runtime_cache_key()?;
@@ -689,13 +700,14 @@ impl TranslationClient {
         };
 
         let mut budget = RetryBudget::new(max_retries);
-        let result = retry::json::<serde_json::Value>(
+        let result = retry::json::<serde_json::Value, _>(
             || {
-                self.inner
+                std::future::ready(Ok(self
+                    .inner
                     .http
                     .get(&url)
                     .headers(headers.clone())
-                    .timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(3))))
             },
             &mut budget,
         )
@@ -800,14 +812,15 @@ impl TranslationClient {
         let headers = self.build_headers();
         let payload = serde_json::json!({"content": eos_token});
         let mut budget = RetryBudget::new(max_retries);
-        let (response, _, _) = retry::json::<LlamaCppTokenizeResponse>(
+        let (response, _, _) = retry::json::<LlamaCppTokenizeResponse, _>(
             || {
-                self.inner
+                std::future::ready(Ok(self
+                    .inner
                     .http
                     .post(&url)
                     .headers(headers.clone())
                     .json(&payload)
-                    .timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(3))))
             },
             &mut budget,
         )
@@ -1091,7 +1104,6 @@ impl TranslationClient {
                 .map_err(|_| ClientError::SemaphoreClosed)?;
             return Ok(ReceiverStream::new(rx));
         }
-        self.enforce_named_strict_preflight().await?;
         let _ = self.inner.config.maybe_reload();
 
         let permit = Arc::clone(&self.inner.semaphore)
@@ -1099,12 +1111,13 @@ impl TranslationClient {
             .await
             .map_err(|_| ClientError::SemaphoreClosed)?;
 
-        let payload = self.build_payload(prompt, true)?;
-        let headers = self.build_headers();
-        let url = self.chat_url();
+        let client = self.prepare_completion_client().await?;
+        let payload = client.build_payload(prompt, true)?;
+        let headers = client.build_headers();
+        let url = client.chat_url();
 
-        let mut budget = RetryBudget::new(self.inner.config.network_max_retries());
-        let (response, _) = self
+        let mut budget = RetryBudget::new(client.inner.config.network_max_retries());
+        let (response, _) = client
             .connect_stream_with_retry(&url, &payload, &headers, &mut budget)
             .await?;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, ClientError>>(64);
@@ -1178,21 +1191,21 @@ impl TranslationClient {
             }
             return Ok(ReceiverStream::new(rx));
         }
-        self.enforce_named_strict_preflight().await?;
         let _ = self.inner.config.maybe_reload();
         let permit = Arc::clone(&self.inner.semaphore)
             .acquire_owned()
             .await
             .map_err(|_| ClientError::SemaphoreClosed)?;
-        let payload = self.build_payload(prompt, true)?;
-        let headers = self.build_headers();
-        let url = self.chat_url();
-        let mut budget = RetryBudget::new(self.inner.config.network_max_retries());
-        let (response, cold) = self
+        let client = self.prepare_completion_client().await?;
+        let payload = client.build_payload(prompt, true)?;
+        let headers = client.build_headers();
+        let url = client.chat_url();
+        let mut budget = RetryBudget::new(client.inner.config.network_max_retries());
+        let (response, cold) = client
             .connect_stream_with_retry(&url, &payload, &headers, &mut budget)
             .await?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let client = self.clone();
+        let client = client.into_owned();
         tokio::spawn(async move {
             let _permit = permit;
             let closed = tx.clone();
@@ -1338,17 +1351,8 @@ impl TranslationClient {
         headers: &reqwest::header::HeaderMap,
         budget: &mut RetryBudget,
     ) -> Result<(reqwest::Response, bool), ClientError> {
-        let response = retry::connect(
-            || {
-                self.inner
-                    .http
-                    .post(url)
-                    .headers(headers.clone())
-                    .json(payload)
-            },
-            budget,
-        )
-        .await?;
+        let response =
+            retry::connect(|| self.completion_attempt(url, payload, headers), budget).await?;
         if self.inner.config.named_profile().is_some() && !response.status().is_success() {
             return Err(http_error(response.status().as_u16(), &[]));
         }

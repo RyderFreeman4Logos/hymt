@@ -542,21 +542,6 @@ fn generation_fingerprint_value(settings: &GenerationSettings) -> serde_json::Va
     canonical_object(fields)
 }
 
-/// Runtime identity excludes probe-local diagnostics and load: neither changes a
-/// model response, while version/build/model/capability changes do.
-fn runtime_fingerprint_value(info: &BackendRuntimeInfo) -> serde_json::Value {
-    match serde_json::to_value(info) {
-        Ok(serde_json::Value::Object(mut fields)) => {
-            fields.remove("active_slots");
-            fields.remove("observed_at_unix_secs");
-            fields.remove("verification_message");
-            serde_json::Value::Object(fields)
-        }
-        Ok(value) => value,
-        Err(_) => serde_json::Value::Null,
-    }
-}
-
 fn validate_f64_range(
     field: &str,
     setting: &Setting<f64>,
@@ -1423,7 +1408,7 @@ impl HotConfig {
             "runtime".to_owned(),
             runtime
                 .as_ref()
-                .map(runtime_fingerprint_value)
+                .map(BackendRuntimeInfo::inference_fingerprint_value)
                 .unwrap_or(serde_json::Value::Null),
         );
         fields.insert(

@@ -339,6 +339,26 @@ impl BackendRuntimeInfo {
         })
     }
 
+    /// Compare the runtime dimensions used by the translation cache and request scope.
+    pub fn matches_inference_scope(&self, other: &Self) -> bool {
+        self == other || self.inference_fingerprint_value() == other.inference_fingerprint_value()
+    }
+
+    /// Runtime identity excludes probe-local diagnostics and load: neither changes a
+    /// model response, while version/build/model/capability changes do.
+    pub(crate) fn inference_fingerprint_value(&self) -> Value {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(mut fields)) => {
+                fields.remove("active_slots");
+                fields.remove("observed_at_unix_secs");
+                fields.remove("verification_message");
+                Value::Object(fields)
+            }
+            Ok(value) => value,
+            Err(_) => Value::Null,
+        }
+    }
+
     pub fn is_verified(&self) -> bool {
         self.verification_status == BackendVerificationStatus::Verified
     }
