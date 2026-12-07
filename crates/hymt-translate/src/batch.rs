@@ -14,7 +14,7 @@ use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::language::resolve_target_language;
 use hymt_core::language_spec::language_spec_for_profile;
-use hymt_core::templates::{PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
+use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 
 use crate::doc_translate::{build_output_path, target_lang_path_suffix};
@@ -130,6 +130,8 @@ pub async fn build_batch_plan(
 ) -> Result<BatchPlan> {
     config.maybe_reload()?;
     let mut snapshot = config.detached_snapshot();
+    let mut named_preflight_pending =
+        snapshot.named_profile().is_some() && snapshot.strict_backend_preflight();
     let concurrency = opts
         .concurrency_override
         .unwrap_or_else(|| snapshot.concurrency())
@@ -244,7 +246,20 @@ pub async fn build_batch_plan(
             }
         }
 
-        if (snapshot.strict_backend_preflight() || client.has_deferred_preflight())
+        if named_preflight_pending {
+            client
+                .with_config(snapshot.clone())?
+                .enforce_named_strict_preflight()
+                .await?;
+            // A fresh probe on the snapshot can also serve later batch execution.
+            if let (None, Some(runtime)) = (
+                config.backend_runtime_info(),
+                snapshot.backend_runtime_info(),
+            ) {
+                config.set_backend_runtime_info_if_generation(snapshot.generation(), runtime);
+            }
+            named_preflight_pending = false;
+        } else if (snapshot.strict_backend_preflight() || client.has_deferred_preflight())
             && snapshot.backend_runtime_info().is_none()
         {
             client.preflight_backend().await?.report_warnings();
@@ -309,7 +324,7 @@ pub async fn build_batch_plan(
                         template_type: template_name,
                         profile_id,
                         inference_fingerprint: inference_fingerprint.hash(),
-                        prompt_schema: PROMPT_SCHEMA_ID,
+                        prompt_schema: plan.token_budget.prompt_schema,
                         config_version: config.config_version() as i64,
                         counting_source: if segmenter.has_exact_tokenizer() {
                             "local"

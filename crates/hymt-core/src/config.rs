@@ -9,12 +9,15 @@ use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::error::CoreError;
 use crate::language::DocumentTranslationPolicy;
 use crate::model_profile::{ModelProfile, UpstreamSource};
 use crate::runtime::{BackendRuntimeInfo, BackendVerificationStatus};
-use crate::templates::PROMPT_SCHEMA_ID;
+use crate::templates::{GENERAL_PROMPT_SCHEMA_ID, PROMPT_SCHEMA_ID};
+
+mod named;
 
 pub const DEFAULT_CONFIG: &str = r#"[endpoint]
 url = "http://127.0.0.1:8401/v1"
@@ -239,6 +242,9 @@ pub enum GenerationBackend {
     /// This conservative profile accepts only common `temperature` and `top_p`
     /// fields; it does not guess nonstandard extension names.
     OpenAiCompatible,
+    /// The official OpenAI Chat Completions API for supported reasoning models.
+    #[serde(rename = "openai")]
+    OpenAi,
 }
 
 impl GenerationBackend {
@@ -248,6 +254,7 @@ impl GenerationBackend {
             Self::LlamaCpp => "llama_cpp",
             Self::Vllm => "vllm",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::OpenAi => "openai",
         }
     }
 
@@ -256,6 +263,7 @@ impl GenerationBackend {
             Self::LlamaCpp => LLAMA_CPP_CAPABILITIES,
             Self::Vllm => VLLM_CAPABILITIES,
             Self::OpenAiCompatible => OPENAI_COMPATIBLE_CAPABILITIES,
+            Self::OpenAi => &[],
         }
     }
 
@@ -535,21 +543,6 @@ fn generation_fingerprint_value(settings: &GenerationSettings) -> serde_json::Va
     canonical_object(fields)
 }
 
-/// Runtime identity excludes probe-local diagnostics and load: neither changes a
-/// model response, while version/build/model/capability changes do.
-fn runtime_fingerprint_value(info: &BackendRuntimeInfo) -> serde_json::Value {
-    match serde_json::to_value(info) {
-        Ok(serde_json::Value::Object(mut fields)) => {
-            fields.remove("active_slots");
-            fields.remove("observed_at_unix_secs");
-            fields.remove("verification_message");
-            serde_json::Value::Object(fields)
-        }
-        Ok(value) => value,
-        Err(_) => serde_json::Value::Null,
-    }
-}
-
 fn validate_f64_range(
     field: &str,
     setting: &Setting<f64>,
@@ -742,6 +735,7 @@ fn generation_backend_from_toml(data: &toml::Table) -> Result<GenerationBackend,
             "llama_cpp" => Ok(GenerationBackend::LlamaCpp),
             "vllm" => Ok(GenerationBackend::Vllm),
             "openai_compatible" => Ok(GenerationBackend::OpenAiCompatible),
+            "openai" => Ok(GenerationBackend::OpenAi),
             _ => Err(CoreError::Config(format!(
                 "endpoint.backend must be llama_cpp, vllm, or openai_compatible, got {value:?}"
             ))),
@@ -832,6 +826,19 @@ impl ConfigState {
     }
 }
 
+#[derive(Debug)]
+struct NamedSelection {
+    name: String,
+    live_observation: Mutex<Option<NamedRuntimeObservation>>,
+}
+
+/// Backend facts from a live probe and the monotonic start of that probe.
+#[derive(Debug)]
+pub struct NamedRuntimeObservation {
+    pub runtime: BackendRuntimeInfo,
+    pub started_at: Instant,
+}
+
 /// Hot-reloadable TOML configuration.
 ///
 /// `[endpoint].profile` is pinned when this object is created so a running
@@ -841,6 +848,7 @@ pub struct HotConfig {
     path: PathBuf,
     state: Arc<RwLock<ConfigState>>,
     detached: bool,
+    named_selection: Option<Arc<NamedSelection>>,
 }
 
 impl HotConfig {
@@ -849,15 +857,46 @@ impl HotConfig {
         Self::from_path(default_config_path())
     }
 
+    /// Opens the usual config with an optional explicit, invocation-pinned profile.
+    pub fn for_profile(name: Option<&str>) -> Result<Self, CoreError> {
+        Self::open(default_config_path(), name)
+    }
+
     /// Opens the config at `path`, creating it if absent.
     pub fn from_path(path: impl Into<PathBuf>) -> Result<Self, CoreError> {
-        let path = path.into();
+        Self::open(path.into(), None)
+    }
+
+    /// Opens an existing config and selects one named profile without modifying it.
+    pub fn named_from_path(path: impl Into<PathBuf>, name: &str) -> Result<Self, CoreError> {
+        Self::open(path.into(), Some(name))
+    }
+
+    fn open(path: PathBuf, name: Option<&str>) -> Result<Self, CoreError> {
+        if name.is_some_and(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
+            return Err(CoreError::Config(
+                "profile names must contain only ASCII letters, digits, '_' or '-'".into(),
+            ));
+        }
         let cfg = Self {
             path,
             state: Arc::new(RwLock::new(ConfigState::empty())),
-            detached: false,
+            detached: name.is_some(),
+            named_selection: name.map(|name| {
+                Arc::new(NamedSelection {
+                    name: name.to_owned(),
+                    live_observation: Mutex::new(None),
+                })
+            }),
         };
-        cfg.ensure_exists()?;
+        if name.is_none() {
+            cfg.ensure_exists()?;
+        }
         cfg.load_from_disk()?;
         Ok(cfg)
     }
@@ -869,11 +908,14 @@ impl HotConfig {
 
     /// Copy one coherent configuration and runtime state for a translation invocation.
     /// The copy cannot reload from disk; later live reloads affect only later invocations.
+    /// A named snapshot shares live admission with its selection, while retaining its own
+    /// planning and cache provenance.
     pub fn detached_snapshot(&self) -> Self {
         Self {
             path: self.path.clone(),
             state: Arc::new(RwLock::new(self.state.read().unwrap().clone())),
             detached: true,
+            named_selection: self.named_selection.clone(),
         }
     }
 
@@ -960,6 +1002,63 @@ impl HotConfig {
             .unwrap_or(ModelProfile::Generic))
     }
 
+    /// Name explicitly selected for this invocation, if any.
+    pub fn named_profile(&self) -> Option<&str> {
+        self.named_selection
+            .as_ref()
+            .map(|named| named.name.as_str())
+    }
+
+    /// Single live observation slot for strict clients opened on this named selection.
+    /// Hold the lock across refresh and admission. Local runtime snapshots are for
+    /// planning and replay and never seed this slot.
+    pub fn live_named_observation(&self) -> Option<&Mutex<Option<NamedRuntimeObservation>>> {
+        let named = self.named_selection.as_deref()?;
+        self.strict_backend_preflight()
+            .then_some(&named.live_observation)
+    }
+
+    /// Whether both configs are ordinary or descend from the same opened named selection.
+    pub fn shares_named_selection(&self, other: &Self) -> bool {
+        match (&self.named_selection, &other.named_selection) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    /// Named general translation uses the generic tokenizer path and its own prompt.
+    pub fn is_general_translation(&self) -> bool {
+        self.named_selection.is_some() && self.model_profile().is_ok_and(ModelProfile::is_generic)
+    }
+
+    pub fn prompt_schema(&self) -> &'static str {
+        if self.is_general_translation() {
+            GENERAL_PROMPT_SCHEMA_ID
+        } else {
+            PROMPT_SCHEMA_ID
+        }
+    }
+
+    /// The official adapter always sends a supported reasoning effort.
+    pub fn reasoning_effort(&self) -> Option<String> {
+        (self.generation_backend().ok() == Some(GenerationBackend::OpenAi))
+            .then(|| self.get_str("inference", "reasoning_effort", "medium"))
+    }
+
+    /// Part of the completion budget held back from visible-output planning.
+    pub fn reasoning_reserve_tokens(&self) -> u32 {
+        if self.generation_backend().ok() == Some(GenerationBackend::OpenAi) {
+            self.get_positive_u32(
+                "translation",
+                "reasoning_reserve_tokens",
+                self.max_output_tokens() / 2,
+            )
+        } else {
+            0
+        }
+    }
+
     // ── translation ─────────────────────────────────────────────────────────
 
     /// Legacy context setting retained as the fallback total backend context.
@@ -1031,6 +1130,9 @@ impl HotConfig {
                     .per_slot_context
                     .map(|runtime_limit| configured.min(runtime_limit))
                     .unwrap_or(configured),
+                BackendVerificationStatus::Unverified if self.is_general_translation() => {
+                    configured
+                }
                 BackendVerificationStatus::Unverified => configured.min(4_096),
             },
             _ => configured,
@@ -1067,6 +1169,9 @@ impl HotConfig {
                     .default_max_generation_tokens
                     .map(|runtime_limit| configured.min(runtime_limit))
                     .unwrap_or(configured),
+                BackendVerificationStatus::Unverified if self.is_general_translation() => {
+                    configured
+                }
                 BackendVerificationStatus::Unverified => configured.min(1_024),
             },
             _ => configured,
@@ -1092,7 +1197,12 @@ impl HotConfig {
     /// Additional network attempts per request, including interrupted response bodies.
     /// This is separate from protocol completeness retries. Zero keeps the initial attempt.
     pub fn network_max_retries(&self) -> u32 {
-        self.get_non_negative_u32("translation", "max_retries", 100)
+        let default = if self.is_general_translation() {
+            2
+        } else {
+            100
+        };
+        self.get_non_negative_u32("translation", "max_retries", default)
     }
 
     /// When true, chunk 0 is translated alone before remaining chunks run in parallel.
@@ -1111,7 +1221,12 @@ impl HotConfig {
     /// limit. Defaults to `384`.
     /// `0` disables the hard cap (budget is only expansion/context-limited).
     pub fn max_source_tokens_per_segment(&self) -> u32 {
-        self.get_non_negative_u32("translation", "max_source_tokens_per_segment", 384)
+        let default = if self.is_general_translation() {
+            0
+        } else {
+            384
+        };
+        self.get_non_negative_u32("translation", "max_source_tokens_per_segment", default)
     }
 
     /// When true, emit per-chunk pipeline timestamps on stderr.
@@ -1214,7 +1329,11 @@ impl HotConfig {
         let runtime_identity_is_attested = runtime
             .as_ref()
             .is_none_or(|info| info.is_verified() && info.served_model.is_some());
-        let service_defaults_are_known = !effective_settings.uses_any_server_defaults()
+        let service_defaults_are_known = (self.is_general_translation()
+            && runtime
+                .as_ref()
+                .is_some_and(|info| info.is_verified() && info.served_model.is_some()))
+            || (!self.is_general_translation() && !effective_settings.uses_any_server_defaults())
             || runtime
                 .as_ref()
                 .is_some_and(|info| info.sampler_defaults.is_complete());
@@ -1288,7 +1407,7 @@ impl HotConfig {
                 ),
                 (
                     "schema".to_owned(),
-                    serde_json::Value::String(PROMPT_SCHEMA_ID.to_owned()),
+                    serde_json::Value::String(self.prompt_schema().to_owned()),
                 ),
                 (
                     "template_type".to_owned(),
@@ -1307,11 +1426,21 @@ impl HotConfig {
                 serde_json::Value::from(self.resolved_max_output_tokens()),
             )]),
         );
+        if let Some(name) = self.named_profile() {
+            fields.insert(
+                "named_profile".to_owned(),
+                serde_json::json!({
+                    "name": name,
+                    "reasoning_effort": self.reasoning_effort(),
+                    "reasoning_reserve_tokens": self.reasoning_reserve_tokens(),
+                }),
+            );
+        }
         fields.insert(
             "runtime".to_owned(),
             runtime
                 .as_ref()
-                .map(runtime_fingerprint_value)
+                .map(BackendRuntimeInfo::inference_fingerprint_value)
                 .unwrap_or(serde_json::Value::Null),
         );
         fields.insert(
@@ -1360,7 +1489,7 @@ impl HotConfig {
     /// Retain complete original paragraphs after exhausted transport completion retries.
     /// Missing settings default to true; explicit false preserves strict failure.
     pub fn completeness_warn_only(&self) -> bool {
-        self.get_bool("completeness", "warn_only", true)
+        self.get_bool("completeness", "warn_only", !self.is_general_translation())
     }
 
     /// Whether ordinary callers may reuse/store application translation outputs.
@@ -1539,8 +1668,20 @@ impl HotConfig {
 
     fn load_from_disk(&self) -> Result<(), CoreError> {
         let content = std::fs::read_to_string(&self.path)?;
-        let data: toml::Table = toml::from_str(&content)
-            .map_err(|e| CoreError::Config(format!("{}: {}", self.path.display(), e)))?;
+        let mut data: toml::Table = toml::from_str(&content).map_err(|error| {
+            if self.named_selection.is_some() {
+                CoreError::Config("could not parse TOML for named profile".to_owned())
+            } else {
+                CoreError::Config(format!("{}: {error}", self.path.display()))
+            }
+        })?;
+        if let Some(name) = self.named_profile() {
+            named::select(&mut data, name)?;
+        } else if generation_backend_from_toml(&data)? == GenerationBackend::OpenAi {
+            return Err(CoreError::Config(
+                "openai requires an explicitly selected named profile".to_owned(),
+            ));
+        }
         if let Some(value) = data.get("completeness") {
             let table = value
                 .as_table()
@@ -1707,6 +1848,11 @@ impl HotConfig {
     where
         F: FnOnce(&mut toml::map::Map<String, toml::Value>),
     {
+        if self.named_profile().is_some() {
+            return Err(CoreError::Config(
+                "open the ordinary config to update Telegram settings".into(),
+            ));
+        }
         self.maybe_reload()?;
         let mut root = {
             let state = self.state.read().unwrap();
@@ -2832,6 +2978,43 @@ mode = "groups"
         assert!(!cfg.add_telegram_owner(42).unwrap());
         assert!(cfg.add_telegram_owner(99).unwrap());
         assert_eq!(cfg.telegram_owners(), vec![42, 99]);
+    }
+
+    #[test]
+    fn named_profile_cannot_persist_telegram_settings() {
+        let path = temp_config_path("tg_named_read_only");
+        let original = r#"[endpoint]
+backend = "llama_cpp"
+url = "http://127.0.0.1:1111/v1"
+model = "ordinary"
+
+[profiles.local.endpoint]
+backend = "openai_compatible"
+url = "http://127.0.0.1:2222/v1"
+model = "selected"
+
+[profiles.local.backend]
+per_request_context = 8192
+
+[profiles.local.translation]
+max_output_tokens = 1024
+"#;
+        fs::write(&path, original).unwrap();
+        let named = HotConfig::named_from_path(&path, "local").unwrap();
+        assert_eq!(named.model(), "selected");
+
+        let owner = named.add_telegram_owner(42);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(owner.is_err());
+        assert!(named.add_telegram_group(-42).is_err());
+        assert!(named.ensure_telegram_claim_password().is_err());
+        assert!(named.regenerate_telegram_claim_password().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let ordinary = HotConfig::from_path(&path).unwrap();
+        assert!(ordinary.add_telegram_owner(42).unwrap());
+        assert_eq!(ordinary.model(), "ordinary");
+        assert_eq!(ordinary.telegram_owners(), vec![42]);
     }
 
     #[test]

@@ -278,6 +278,25 @@ impl BackendRuntimeInfo {
         models: &Value,
         observed_at_unix_secs: u64,
     ) -> Result<Self, String> {
+        Self::parse_openai_models(backend, models, observed_at_unix_secs, None)
+    }
+
+    /// Select the configured alias from an advertisement without retaining provider metadata.
+    pub fn from_openai_models_for(
+        backend: GenerationBackend,
+        models: &Value,
+        observed_at_unix_secs: u64,
+        expected: &str,
+    ) -> Result<Self, String> {
+        Self::parse_openai_models(backend, models, observed_at_unix_secs, Some(expected))
+    }
+
+    fn parse_openai_models(
+        backend: GenerationBackend,
+        models: &Value,
+        observed_at_unix_secs: u64,
+        expected: Option<&str>,
+    ) -> Result<Self, String> {
         let object = models
             .as_object()
             .ok_or_else(|| "/models response must be a JSON object".to_owned())?;
@@ -287,11 +306,12 @@ impl BackendRuntimeInfo {
             .ok_or_else(|| "/models response must contain a data array".to_owned())?;
         let served_model = data
             .iter()
-            .find_map(|entry| entry.get("id").and_then(Value::as_str))
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .find(|id| expected.is_none_or(|model| model == *id))
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned)
             .ok_or_else(|| "/models response did not expose a model id".to_owned())?;
-        let model_metadata = data.first().cloned();
+        let model_metadata = expected.is_none().then(|| data.first().cloned()).flatten();
         let server_identity = identity(&[Some(&served_model)]);
 
         Ok(Self {
@@ -317,6 +337,26 @@ impl BackendRuntimeInfo {
             verification_message: None,
             server_identity,
         })
+    }
+
+    /// Compare the runtime dimensions used by the translation cache and request scope.
+    pub fn matches_inference_scope(&self, other: &Self) -> bool {
+        self == other || self.inference_fingerprint_value() == other.inference_fingerprint_value()
+    }
+
+    /// Runtime identity excludes probe-local diagnostics and load: neither changes a
+    /// model response, while version/build/model/capability changes do.
+    pub(crate) fn inference_fingerprint_value(&self) -> Value {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(mut fields)) => {
+                fields.remove("active_slots");
+                fields.remove("observed_at_unix_secs");
+                fields.remove("verification_message");
+                Value::Object(fields)
+            }
+            Ok(value) => value,
+            Err(_) => Value::Null,
+        }
     }
 
     pub fn is_verified(&self) -> bool {

@@ -31,7 +31,11 @@ use hymt_core::language::{
 };
 use hymt_core::language_spec::{language_spec_for_profile, language_spec_or_none, LanguageFamily};
 use hymt_core::model_profile::ModelProfile;
-use hymt_core::templates::{build_prompt, PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
+#[cfg(test)]
+use hymt_core::templates::PROMPT_SCHEMA_ID;
+use hymt_core::templates::{
+    build_general_prompt, build_prompt, PromptOpts, TemplateType, GENERAL_TRANSLATION_INSTRUCTION,
+};
 use hymt_segment::Segmenter;
 #[cfg(test)]
 use pulldown_cmark::TagEnd;
@@ -619,6 +623,13 @@ pub(crate) fn effective_document_translation_policy(
         .unwrap_or_else(|| config.document_translation_policy())
 }
 
+/// Override the source counter when the plan's budget is measured in UTF-8 bytes.
+pub fn source_budget_segmenter(config: &HotConfig) -> Option<Segmenter> {
+    config
+        .is_general_translation()
+        .then(Segmenter::byte_counting)
+}
+
 /// Compute token budget and segment `text` into a [`TranslationPlan`].
 ///
 /// The available token budget per segment accounts for:
@@ -684,6 +695,9 @@ fn plan_translation_input(
 ) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
     language_spec_for_profile(target_lang, profile)?;
+    let budget_segmenter = source_budget_segmenter(config);
+    let general = budget_segmenter.is_some();
+    let segmenter = budget_segmenter.as_ref().unwrap_or(segmenter);
     let counting_profile = if profile == ModelProfile::HyMt3_7b
         && (segmenter.tokenizer_identity() != profile.tokenizer_sha256()
             || !config
@@ -698,7 +712,7 @@ fn plan_translation_input(
     let max_output = config.resolved_max_output_tokens() as usize;
     let input_capacity = per_request_context.saturating_sub(max_output);
     let overhead_prompt = prompt_for_budget("", target_lang, template, opts, config)?;
-    let overhead = count_final_request(counting_profile, segmenter, &overhead_prompt);
+    let overhead = count_final_request(counting_profile, segmenter, &overhead_prompt, general);
     reject_approximate_budget_if_strict(overhead.source, config)?;
 
     let base_budget = input_capacity.saturating_sub(overhead.tokens);
@@ -711,7 +725,8 @@ fn plan_translation_input(
     }
 
     let ratio = expansion_ratio(target_lang).max(MIN_EXPANSION_FOR_BUDGET);
-    let max_safe = ((max_output as f64) / (ratio * OUTPUT_SAFETY_FACTOR)) as usize;
+    let visible_output = max_output.saturating_sub(config.reasoning_reserve_tokens() as usize);
+    let max_safe = ((visible_output as f64) / (ratio * OUTPUT_SAFETY_FACTOR)) as usize;
     let mut available = base_budget.min(max_safe).max(1);
     // Hard cap keeps multi-k documents from remaining a single slow segment when
     // the request budget and max output reservation still leave a multi-k source budget.
@@ -721,17 +736,20 @@ fn plan_translation_input(
     }
 
     if text.is_empty() {
-        let token_budget = make_token_budget(TokenBudgetOptions {
-            profile,
-            counting_source: overhead.source,
-            per_slot_context: per_request_context,
-            input_capacity_tokens: input_capacity,
-            output_reservation_tokens: max_output,
-            template_tokens: overhead.tokens,
-            safety_margin_tokens: overhead.safety_margin_tokens,
-            revisions: 0,
-            segment_input_tokens: Vec::new(),
-        });
+        let token_budget = make_token_budget(
+            TokenBudgetOptions {
+                profile,
+                counting_source: overhead.source,
+                per_slot_context: per_request_context,
+                input_capacity_tokens: input_capacity,
+                output_reservation_tokens: max_output,
+                template_tokens: overhead.tokens,
+                safety_margin_tokens: overhead.safety_margin_tokens,
+                revisions: 0,
+                segment_input_tokens: Vec::new(),
+            },
+            config,
+        );
         emit_approximate_budget_warning(&token_budget);
         return Ok(TranslationPlan {
             source_tokens: 0,
@@ -783,19 +801,22 @@ fn plan_translation_input(
             TokenCountingSource::Local
         };
     reject_approximate_budget_if_strict(counting_source, config)?;
-    let token_budget = make_token_budget(TokenBudgetOptions {
-        profile,
-        counting_source,
-        per_slot_context: per_request_context,
-        input_capacity_tokens: input_capacity,
-        output_reservation_tokens: max_output,
-        template_tokens: overhead.tokens,
-        safety_margin_tokens: overhead
-            .safety_margin_tokens
-            .max(fitted.safety_margin_tokens),
-        revisions: fitted.revisions,
-        segment_input_tokens: fitted.segment_input_tokens,
-    });
+    let token_budget = make_token_budget(
+        TokenBudgetOptions {
+            profile,
+            counting_source,
+            per_slot_context: per_request_context,
+            input_capacity_tokens: input_capacity,
+            output_reservation_tokens: max_output,
+            template_tokens: overhead.tokens,
+            safety_margin_tokens: overhead
+                .safety_margin_tokens
+                .max(fitted.safety_margin_tokens),
+            revisions: fitted.revisions,
+            segment_input_tokens: fitted.segment_input_tokens,
+        },
+        config,
+    );
     emit_approximate_budget_warning(&token_budget);
 
     Ok(TranslationPlan {
@@ -870,7 +891,12 @@ impl FinalRequestBudgetOptions<'_> {
             self.prompt_opts,
             self.config,
         )?;
-        let request = count_final_request(self.profile, self.segmenter, &prompt);
+        let request = count_final_request(
+            self.profile,
+            self.segmenter,
+            &prompt,
+            self.config.is_general_translation(),
+        );
         if request.tokens > self.input_capacity {
             return Ok(false);
         }
@@ -887,7 +913,14 @@ fn prompt_for_budget(
     config: &HotConfig,
 ) -> Result<String> {
     Ok(prompt_with_retry_instruction(
-        build_prompt(segment, target_lang, template, opts)?,
+        render_segment_prompt(
+            segment,
+            None,
+            target_lang,
+            template,
+            opts,
+            config.is_general_translation(),
+        )?,
         segment,
         config,
     ))
@@ -897,7 +930,11 @@ fn prompt_with_retry_instruction(mut prompt: String, segment: &str, config: &Hot
     // Execution uses this exact retry prompt, including every source URL, so
     // response-dependent hints cannot exceed the reservation or change tokenization.
     if config.completeness_max_retries() > 0 {
-        prompt.push_str(&completeness_retry_instruction(segment));
+        if config.is_general_translation() {
+            prompt.insert_str(prompt.len() - 1, r#","previous_attempt_incomplete":true"#);
+        } else {
+            prompt.push_str(&completeness_retry_instruction(segment));
+        }
     }
     prompt
 }
@@ -908,18 +945,34 @@ fn render_segment_prompt(
     target_lang: &str,
     template: &TemplateType,
     opts: &PromptOpts,
+    general: bool,
 ) -> Result<String> {
     if let Some(prompt) = prepared_prompt {
         return Ok(prompt.to_owned());
     }
-    Ok(build_prompt(segment, target_lang, template, opts)?)
+    if general {
+        Ok(build_general_prompt(segment, target_lang, template, opts)?)
+    } else {
+        Ok(build_prompt(segment, target_lang, template, opts)?)
+    }
 }
 
 fn count_final_request(
     profile: ModelProfile,
     segmenter: &Segmenter,
     prompt: &str,
+    general: bool,
 ) -> FinalRequestTokens {
+    if general {
+        // One estimated token per UTF-8 byte includes both messages. The server's framing is unknown.
+        return FinalRequestTokens {
+            tokens: prompt.len()
+                + GENERAL_TRANSLATION_INSTRUCTION.len()
+                + APPROXIMATE_CHAT_FRAMING_TOKENS,
+            source: TokenCountingSource::Approximate,
+            safety_margin_tokens: APPROXIMATE_CHAT_FRAMING_TOKENS,
+        };
+    }
     if segmenter.has_exact_tokenizer() {
         if let Some(rendered) = profile.render_chat_user_prompt(prompt) {
             if let Some(tokens) = segmenter.count_tokens_exact(&rendered) {
@@ -972,7 +1025,7 @@ fn token_budget_warning(profile: ModelProfile) -> String {
     )
 }
 
-fn make_token_budget(options: TokenBudgetOptions) -> TokenBudget {
+fn make_token_budget(options: TokenBudgetOptions, config: &HotConfig) -> TokenBudget {
     let TokenBudgetOptions {
         profile,
         counting_source,
@@ -985,7 +1038,7 @@ fn make_token_budget(options: TokenBudgetOptions) -> TokenBudget {
         segment_input_tokens,
     } = options;
     TokenBudget {
-        prompt_schema: PROMPT_SCHEMA_ID,
+        prompt_schema: config.prompt_schema(),
         counting_source,
         profile_id: profile.id().to_owned(),
         tokenizer_revision: profile
@@ -1000,7 +1053,9 @@ fn make_token_budget(options: TokenBudgetOptions) -> TokenBudget {
         revisions,
         segment_input_tokens,
         warning: (counting_source == TokenCountingSource::Approximate)
-            .then(|| token_budget_warning(profile)),
+            .then(|| if config.is_general_translation() {
+                format!("Warning: approximate token budgeting uses one token per UTF-8 byte plus {APPROXIMATE_CHAT_FRAMING_TOKENS} framing tokens. The endpoint tokenizer and chat framing are unavailable. Set translation.strict_token_budget = true to refuse this fallback.")
+            } else { token_budget_warning(profile) }),
     }
 }
 
@@ -1026,6 +1081,7 @@ fn fit_segments_to_final_request_budget(
         used_approximate: false,
     };
 
+    let general = options.config.is_general_translation();
     for ((segment, index), group) in segments.into_iter().zip(indexes).zip(groups) {
         let mut pending = vec![segment];
         while let Some(segment) = pending.pop() {
@@ -1036,7 +1092,8 @@ fn fit_segments_to_final_request_budget(
                 options.prompt_opts,
                 options.config,
             )?;
-            let final_request = count_final_request(options.profile, options.segmenter, &prompt);
+            let final_request =
+                count_final_request(options.profile, options.segmenter, &prompt, general);
             reject_approximate_budget_if_strict(final_request.source, options.config)?;
             fitted.used_approximate |= final_request.source == TokenCountingSource::Approximate;
             fitted.safety_margin_tokens = fitted
@@ -1056,9 +1113,13 @@ fn fit_segments_to_final_request_budget(
             }
             let source_tokens = options.segmenter.count_tokens(&segment);
             let excess = final_request.tokens.saturating_sub(options.input_capacity);
-            let split_limit = source_tokens
-                .saturating_sub(excess)
-                .min(source_tokens.saturating_sub(1));
+            let mut split_limit = source_tokens.saturating_sub(excess);
+            if general {
+                // JSON escaping can exceed the source byte count. Keep splitting
+                // and recheck the rendered prompt, leaving room for UTF-8 characters.
+                split_limit = split_limit.max(source_tokens / 2).max(4);
+            }
+            let split_limit = split_limit.min(source_tokens.saturating_sub(1));
             if split_limit == 0 {
                 anyhow::bail!(
                     "final request for a segment is {}/{} input tokens after chat-template framing; it cannot be split further",
@@ -1107,8 +1168,8 @@ fn admit_link_prompts(
             continue;
         };
         let retry = prompt_with_retry_instruction(prompt.clone(), segment, options.config);
-        let initial = count_final_request(options.profile, options.segmenter, &prompt);
-        let retry = count_final_request(options.profile, options.segmenter, &retry);
+        let initial = count_final_request(options.profile, options.segmenter, &prompt, false);
+        let retry = count_final_request(options.profile, options.segmenter, &retry, false);
         let tokens = initial.tokens.max(retry.tokens);
         if initial.source == TokenCountingSource::Local
             && retry.source == TokenCountingSource::Local
@@ -1133,6 +1194,7 @@ pub(crate) mod offline_replay;
 use completeness_admission::{
     approx_source_tokens, validate_exhausted_attempt, validate_provider_attempt, CheckedAttempt,
 };
+pub use offline_replay::translation_plan_provenance;
 mod paragraph_stream;
 mod retained_original;
 pub use retained_original::RetainedRegion;
@@ -1440,8 +1502,14 @@ async fn translate_segment_with_completeness(
         opts,
         config,
     } = request;
-    let initial_prompt =
-        render_segment_prompt(segment, prepared_prompt, target_lang, template, opts)?;
+    let initial_prompt = render_segment_prompt(
+        segment,
+        prepared_prompt,
+        target_lang,
+        template,
+        opts,
+        config.is_general_translation(),
+    )?;
     let max_retries = config.completeness_max_retries() as usize;
     let mut last: Option<CheckedAttempt> = None;
 
@@ -1609,6 +1677,7 @@ async fn translate_segment_with_completeness_streaming(
         request.target_lang,
         request.template,
         request.opts,
+        request.config.is_general_translation(),
     )?;
     timing.log(request.index, "request_start");
     let mut stream = if output_mode == StreamOutputMode::Optimistic {
@@ -1830,7 +1899,8 @@ async fn prepare_invocation(ctx: &TranslationCtx<'_>) -> Result<(HotConfig, Tran
     let reloaded = ctx.config.maybe_reload()?;
     let config = ctx.config.detached_snapshot();
     let client = ctx.client.with_config(config.clone())?;
-    if (config.strict_backend_preflight() || client.has_deferred_preflight())
+    if !client.enforce_named_strict_preflight().await?
+        && (config.strict_backend_preflight() || client.has_deferred_preflight())
         && (reloaded || config.backend_runtime_info().is_none())
     {
         let preflight = if reloaded {
@@ -1840,7 +1910,7 @@ async fn prepare_invocation(ctx: &TranslationCtx<'_>) -> Result<(HotConfig, Tran
         };
         preflight.report_warnings();
     }
-    Ok((config, client))
+    Ok((config, client.pin_named_runtime()?))
 }
 
 /// Translate `text` to `target_lang`, caching and translating segments in parallel.
@@ -1970,7 +2040,7 @@ async fn translate_text_planned(
                     template_type: template_name,
                     profile_id,
                     inference_fingerprint: inference_fingerprint.hash(),
-                    prompt_schema: PROMPT_SCHEMA_ID,
+                    prompt_schema: ctx.config.prompt_schema(),
                     config_version: ctx.config.config_version() as i64,
                     counting_source,
                 },
@@ -2109,7 +2179,7 @@ async fn translate_text_planned(
         },
         profile_id: profile_id.to_owned(),
         inference_fingerprint: inference_fingerprint.hash().to_owned(),
-        prompt_schema: PROMPT_SCHEMA_ID.to_owned(),
+        prompt_schema: ctx.config.prompt_schema().to_owned(),
         cache_hits: Some(cache_hits),
         cold_source_tokens: cold_generation.then_some(source_tokens),
         counting_source: Some(counting_source.to_owned()),
@@ -2471,7 +2541,7 @@ async fn translate_text_stream_inner(
                     template_type: template_name,
                     profile_id,
                     inference_fingerprint: inference_fingerprint.hash(),
-                    prompt_schema: PROMPT_SCHEMA_ID,
+                    prompt_schema: ctx.config.prompt_schema(),
                     config_version: ctx.config.config_version() as i64,
                     counting_source,
                 },
@@ -2756,7 +2826,7 @@ async fn translate_text_stream_inner(
         },
         profile_id: profile_id.to_owned(),
         inference_fingerprint: inference_fingerprint.hash().to_owned(),
-        prompt_schema: PROMPT_SCHEMA_ID.to_owned(),
+        prompt_schema: ctx.config.prompt_schema().to_owned(),
         cache_hits: Some(cache_hits),
         cold_source_tokens: cold_generation.then_some(source_tokens),
         counting_source: Some(counting_source.to_owned()),
@@ -3750,6 +3820,9 @@ mod tests {
         };
         let headers = std::str::from_utf8(&request[..header_end])
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if headers.starts_with("GET ") {
+            return Ok(request);
+        }
         let content_length = headers
             .lines()
             .find_map(|line| {
@@ -5570,6 +5643,7 @@ After ordinary prose must also be translated in document order.\n"
             ModelProfile::Generic,
             &seg,
             &build_prompt("", "zh", &TemplateType::Default, &opts).unwrap(),
+            false,
         )
         .tokens;
         let max_output_tokens = 512;

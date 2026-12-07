@@ -35,8 +35,8 @@ pub(crate) enum LanguageCommand {
 }
 
 impl LanguageCommand {
-    pub(crate) fn run(&self, explicit: Option<&str>) -> Result<()> {
-        let Ok((config, profile)) = HotConfig::new().and_then(|config| {
+    pub(crate) fn run(&self, explicit: Option<&str>, named: Option<&str>) -> Result<()> {
+        let Ok((config, profile)) = HotConfig::for_profile(named).and_then(|config| {
             let profile = config.model_profile()?;
             Ok((config, profile))
         }) else {

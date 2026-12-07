@@ -882,7 +882,7 @@ async fn transport_retries_stay_inside_the_admitted_request_budget() {
                     .as_str()
                     .unwrap();
                 let tokens =
-                    count_final_request(config.model_profile().unwrap(), &segmenter, prompt);
+                    count_final_request(config.model_profile().unwrap(), &segmenter, prompt, false);
                 assert!(
                     tokens.tokens <= plan.token_budget.input_capacity_tokens,
                     "captured request exceeds admitted input budget: {}/{} (context={context_window}, streaming={streaming})",

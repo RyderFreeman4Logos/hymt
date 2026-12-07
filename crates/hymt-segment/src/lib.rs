@@ -253,12 +253,11 @@ pub fn create_segmenter(profile: ModelProfile) -> Result<Segmenter, SegmentError
 }
 
 pub struct Segmenter {
+    byte_counting: bool,
     #[cfg(feature = "tokenizer")]
     tokenizer: Option<HfTokenizer>,
     #[cfg(feature = "tokenizer")]
     tokenizer_identity: Option<String>,
-    #[cfg(not(feature = "tokenizer"))]
-    _marker: std::marker::PhantomData<()>,
 }
 
 impl Segmenter {
@@ -279,6 +278,7 @@ impl Segmenter {
                 None => (None, None),
             };
             Ok(Self {
+                byte_counting: false,
                 tokenizer,
                 tokenizer_identity,
             })
@@ -286,26 +286,33 @@ impl Segmenter {
         #[cfg(not(feature = "tokenizer"))]
         {
             let _ = tokenizer_path;
-            Ok(Self {
-                _marker: std::marker::PhantomData,
-            })
+            Ok(Self::fallback())
         }
     }
 
-    /// Create a `Segmenter` without a tokenizer; uses character-count fallback.
+    /// Create a `Segmenter` with the usual token estimate.
     pub fn fallback() -> Self {
-        #[cfg(feature = "tokenizer")]
-        return Self {
-            tokenizer: None,
-            tokenizer_identity: None,
-        };
-        #[cfg(not(feature = "tokenizer"))]
         Self {
-            _marker: std::marker::PhantomData,
+            byte_counting: false,
+            #[cfg(feature = "tokenizer")]
+            tokenizer: None,
+            #[cfg(feature = "tokenizer")]
+            tokenizer_identity: None,
+        }
+    }
+
+    /// Estimate one token per UTF-8 byte when the request budget uses that unit.
+    pub fn byte_counting() -> Self {
+        Self {
+            byte_counting: true,
+            ..Self::fallback()
         }
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
+        if self.byte_counting {
+            return text.len();
+        }
         #[cfg(feature = "tokenizer")]
         if let Some(tok) = &self.tokenizer {
             return tok
