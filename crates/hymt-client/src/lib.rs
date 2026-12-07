@@ -553,12 +553,22 @@ impl TranslationClient {
         if config.named_profile().is_none() || !config.strict_backend_preflight() {
             return Ok(false);
         }
-        if let Some(runtime) = config.backend_runtime_info() {
-            let configured = self.configured_backend_info()?;
-            let warnings = self.preflight_warnings(&runtime, &configured)?;
-            self.backend_preflight_report(runtime, warnings, true)?;
-        } else {
-            self.preflight_backend().await?;
+        match config.backend_runtime_info() {
+            Some(runtime)
+                if unix_timestamp_secs()
+                    .checked_sub(runtime.observed_at_unix_secs)
+                    .is_some_and(|age| age < BACKEND_PREFLIGHT_TTL.as_secs()) =>
+            {
+                let configured = self.configured_backend_info()?;
+                let warnings = self.preflight_warnings(&runtime, &configured)?;
+                self.backend_preflight_report(runtime, warnings, true)?;
+            }
+            Some(_) => {
+                self.refresh_backend_preflight().await?;
+            }
+            None => {
+                self.preflight_backend().await?;
+            }
         }
         Ok(true)
     }
@@ -1339,6 +1349,9 @@ impl TranslationClient {
             budget,
         )
         .await?;
+        if self.inner.config.named_profile().is_some() && !response.status().is_success() {
+            return Err(http_error(response.status().as_u16(), &[]));
+        }
         let cold = !budget.retried() && cold_generation(response.headers());
         Ok((response, cold))
     }

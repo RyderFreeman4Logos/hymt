@@ -61,6 +61,40 @@ fn success() -> String {
 }
 
 #[tokio::test]
+async fn named_specialist_rejects_redirect_with_completion_body() {
+    let redirect = response(
+        307,
+        r#"{"choices":[{"index":0,"message":{"content":"redirect is not a completion"},"finish_reason":"stop"}]}"#,
+        0,
+    )
+    .replacen("\r\ncontent-type:", "\r\nLocation: /redirected\r\ncontent-type:", 1);
+    let server = server(vec![redirect]).await;
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[profiles.local.endpoint]
+url = "{}"
+backend = "llama_cpp"
+model = "fixture"
+profile = "hy_mt2_7b"
+"#,
+            server.endpoint
+        ),
+    )
+    .unwrap();
+    let config = hymt_core::config::HotConfig::named_from_path(path, "local").unwrap();
+    let client = TranslationClient::new(config).unwrap();
+    let completion = client.translate_with_completion("fixture source").await;
+    assert!(matches!(completion, Err(ClientError::Http { status: 307, body }) if body.is_empty()));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("POST /v1/chat/completions "));
+}
+
+#[tokio::test]
 async fn complete_http_exchange_retries_body_and_respects_configured_counts() {
     for (retries, first, expected_success, expected_requests) in [
         (1, response(400, "invalid JSON configuration", 0), false, 1),

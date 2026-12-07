@@ -136,6 +136,57 @@ async fn rebinding_named_profile_rediscovers_runtime() {
     );
 }
 
+#[tokio::test]
+async fn named_strict_preflight_refreshes_expired_success_and_failure() {
+    for (models, permitted) in [
+        (["named-model", "other"], false),
+        (["other", "named-model"], true),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_, config) = profile_rebind_fixture(
+            &fixture.path().join("config.toml"),
+            listener.local_addr().unwrap(),
+        );
+        let client = TranslationClient::new(config.clone()).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut models = models.into_iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut socket).await;
+                let is_probe = request.starts_with("GET /v1/models ");
+                captured.lock().unwrap().push(is_probe);
+                let reply = if is_probe {
+                    serde_json::json!({"data":[{"id":models.next().unwrap()}]})
+                } else {
+                    assert!(request.starts_with("POST /v1/chat/completions "));
+                    serde_json::json!({"model":"named-model","choices":[{
+                        "finish_reason":"stop","message":{"content":"fixture result"}
+                    }]})
+                };
+                respond_json(&mut socket, &reply.to_string()).await;
+            }
+        });
+
+        let mut old = client.inspect_backend().await.unwrap().runtime;
+        assert_eq!(old.is_verified(), !permitted);
+        old.observed_at_unix_secs = unix_timestamp_secs() - BACKEND_PREFLIGHT_TTL.as_secs();
+        config.set_backend_runtime_info(old);
+        let rebound = client.with_config(config.detached_snapshot()).unwrap();
+        let result = rebound.translate_with_completion("fixture source").await;
+        if permitted {
+            assert_eq!(result.unwrap().text, "fixture result");
+            assert_eq!(*requests.lock().unwrap(), [true, true, false]);
+        } else {
+            assert!(matches!(result, Err(ClientError::BackendPreflight(_))));
+            assert_eq!(*requests.lock().unwrap(), [true, true]);
+        }
+        server.abort();
+    }
+}
+
 async fn respond(listener: TcpListener, bodies: Vec<&'static str>) {
     for body in bodies {
         let (mut socket, _) = listener.accept().await.expect("accept props request");
