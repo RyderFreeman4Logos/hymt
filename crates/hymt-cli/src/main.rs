@@ -27,9 +27,10 @@ use hymt_translate::docs::{run_info_command, run_man_command, ManInfoOpts};
 use hymt_translate::exec_wrapper::{run_exec_command, ExecCommandOpts};
 use hymt_translate::precache::run_precache;
 use hymt_translate::translate::{
-    plan_translation, template_options_hash, translate_file, translate_text,
-    translate_text_stream_with_mode, translation_plan_provenance, write_translation_output,
-    StreamEvent, StreamOutputMode, TranslationCtx, TranslationOutcome, TranslationPlan,
+    plan_translation, source_budget_segmenter, template_options_hash, translate_file,
+    translate_text, translate_text_stream_with_mode, translation_plan_provenance,
+    write_translation_output, StreamEvent, StreamOutputMode, TranslationCtx, TranslationOutcome,
+    TranslationPlan,
 };
 use hymt_translate::{ReadableConfigTranslation, TomlTranslation};
 
@@ -1811,8 +1812,12 @@ async fn run_estimate(
     let segmenter = make_segmenter(config)?;
     let plan = plan_translation("sample", target_lang, config, &segmenter, template, opts)?;
     let source_lang = estimate_source_lang(target_lang, config);
-    let chars_per_segment =
-        estimate_chars_per_segment(plan.available_source_tokens, &segmenter, &source_lang);
+    let budget_segmenter = source_budget_segmenter(config);
+    let chars_per_segment = estimate_chars_per_segment(
+        plan.available_source_tokens,
+        budget_segmenter.as_ref().unwrap_or(&segmenter),
+        &source_lang,
+    );
     let segments = estimate_segment_count(args.source_chars, chars_per_segment)?;
 
     let history = HistoryDB::default();
@@ -1832,6 +1837,7 @@ async fn run_estimate(
             .unwrap_or_else(|| config.document_translation_policy()),
     );
     let fingerprint = config.inference_fingerprint(template_name, &options_hash)?;
+    // Timing uses the same token units as the stored cold-source samples.
     let sample = build_source_sample(&source_lang, 512);
     let source_tokens = (source_chars as u128 * segmenter.count_tokens(&sample) as u128)
         .div_ceil(sample.chars().count().max(1) as u128);

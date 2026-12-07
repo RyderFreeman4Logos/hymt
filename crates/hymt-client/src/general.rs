@@ -71,6 +71,7 @@ impl TranslationClient {
         &self,
         prompt: &str,
     ) -> Result<TranslationCompletion, ClientError> {
+        self.enforce_named_strict_preflight().await?;
         let _permit = self
             .inner
             .semaphore

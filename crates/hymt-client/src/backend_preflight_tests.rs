@@ -351,6 +351,75 @@ async fn strict_preflight_refuses_material_context_mismatch_before_translation()
 }
 
 #[tokio::test]
+async fn named_specialist_preflight_uses_same_sampler_criteria_for_recorded_runtime() {
+    for (response, mismatch) in [
+        (
+            r#"{"model_alias":"served-model","n_ctx":16384,"n_ctx_per_seq":16384}"#,
+            false,
+        ),
+        (
+            r#"{"model_alias":"served-model","n_ctx":16384,"n_ctx_per_seq":16384,"default_generation_settings":{"params":{"repetition_penalty":1.05}}}"#,
+            true,
+        ),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("config.toml");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[profiles.local.endpoint]
+url = "http://{address}/v1"
+backend = "llama_cpp"
+model = "served-model"
+profile = "hy_mt2_7b"
+
+[profiles.local.backend]
+total_context = 16384
+
+[profiles.local.translation]
+strict_backend_preflight = true
+max_retries = 0
+"#
+            ),
+        )
+        .unwrap();
+        let config = HotConfig::named_from_path(path, "local").unwrap();
+        let client = TranslationClient::new(config.clone()).unwrap();
+        let server = tokio::spawn(respond(listener, vec![response, response]));
+        let fresh = client.preflight_backend().await;
+        let inspected = client.inspect_backend().await.unwrap();
+        server.await.unwrap();
+        assert!(inspected.runtime.is_verified());
+        assert!(!inspected.runtime.sampler_defaults.is_complete());
+        assert!(!config
+            .inference_fingerprint("default", "")
+            .unwrap()
+            .is_cache_verified());
+        let rebound = TranslationClient::new(config.detached_snapshot()).unwrap();
+        let recorded = rebound.enforce_named_strict_preflight().await;
+        if mismatch {
+            let Err(ClientError::BackendPreflight(fresh_reason)) = fresh else {
+                panic!("fresh preflight must reject a sampler wire-key mismatch");
+            };
+            assert!(
+                fresh_reason.contains("sampler wire-key mismatch"),
+                "{fresh_reason}"
+            );
+            assert!(
+                matches!(recorded, Err(ClientError::BackendPreflight(reason)) if reason == fresh_reason)
+            );
+        } else {
+            assert!(fresh.unwrap().warnings.is_empty());
+            assert!(inspected.warnings.is_empty());
+            assert!(recorded.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 async fn preflight_reports_profile_model_mismatch() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
     let address = listener.local_addr().expect("listener address");

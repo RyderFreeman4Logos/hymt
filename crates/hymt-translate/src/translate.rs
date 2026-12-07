@@ -623,6 +623,13 @@ pub(crate) fn effective_document_translation_policy(
         .unwrap_or_else(|| config.document_translation_policy())
 }
 
+/// Override the source counter when the plan's budget is measured in UTF-8 bytes.
+pub fn source_budget_segmenter(config: &HotConfig) -> Option<Segmenter> {
+    config
+        .is_general_translation()
+        .then(Segmenter::byte_counting)
+}
+
 /// Compute token budget and segment `text` into a [`TranslationPlan`].
 ///
 /// The available token budget per segment accounts for:
@@ -688,14 +695,9 @@ fn plan_translation_input(
 ) -> Result<TranslationPlan> {
     let profile = config.model_profile().map_err(|error| anyhow!(error))?;
     language_spec_for_profile(target_lang, profile)?;
-    let general = config.is_general_translation();
-    let byte_segmenter;
-    let segmenter = if general {
-        byte_segmenter = Segmenter::byte_counting();
-        &byte_segmenter
-    } else {
-        segmenter
-    };
+    let budget_segmenter = source_budget_segmenter(config);
+    let general = budget_segmenter.is_some();
+    let segmenter = budget_segmenter.as_ref().unwrap_or(segmenter);
     let counting_profile = if profile == ModelProfile::HyMt3_7b
         && (segmenter.tokenizer_identity() != profile.tokenizer_sha256()
             || !config
@@ -1897,7 +1899,8 @@ async fn prepare_invocation(ctx: &TranslationCtx<'_>) -> Result<(HotConfig, Tran
     let reloaded = ctx.config.maybe_reload()?;
     let config = ctx.config.detached_snapshot();
     let client = ctx.client.with_config(config.clone())?;
-    if (config.strict_backend_preflight() || client.has_deferred_preflight())
+    if !client.enforce_named_strict_preflight().await?
+        && (config.strict_backend_preflight() || client.has_deferred_preflight())
         && (reloaded || config.backend_runtime_info().is_none())
     {
         let preflight = if reloaded {

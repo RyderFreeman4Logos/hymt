@@ -545,6 +545,24 @@ impl TranslationClient {
         self.preflight_backend_inner(false, true).await
     }
 
+    /// Enforce strict preflight for a named translation. Revalidate recorded facts
+    /// before reuse, including observations recorded by diagnostic inspection.
+    /// Returns whether the named strict policy applies.
+    pub async fn enforce_named_strict_preflight(&self) -> Result<bool, ClientError> {
+        let config = &self.inner.config;
+        if config.named_profile().is_none() || !config.strict_backend_preflight() {
+            return Ok(false);
+        }
+        if let Some(runtime) = config.backend_runtime_info() {
+            let configured = self.configured_backend_info()?;
+            let warnings = self.preflight_warnings(&runtime, &configured)?;
+            self.backend_preflight_report(runtime, warnings, true)?;
+        } else {
+            self.preflight_backend().await?;
+        }
+        Ok(true)
+    }
+
     /// Bypass the preflight TTL, for inspection and restart/profile-change checks.
     pub async fn refresh_backend_preflight(&self) -> Result<BackendPreflight, ClientError> {
         self.preflight_backend_inner(true, true).await
@@ -611,7 +629,9 @@ impl TranslationClient {
         {
             return Err(ClientError::ConfigChangedDuringPreflight);
         }
-        let warnings = self.preflight_warnings(&runtime)?;
+        let configured = self.configured_backend_info()?;
+        let warnings = self.preflight_warnings(&runtime, &configured)?;
+        self.log_incomplete_sampler_defaults(&runtime, &configured);
         if self.inner.config.generation() != generation {
             return Err(ClientError::ConfigChangedDuringPreflight);
         }
@@ -829,8 +849,11 @@ impl TranslationClient {
         })
     }
 
-    fn preflight_warnings(&self, runtime: &BackendRuntimeInfo) -> Result<Vec<String>, ClientError> {
-        let configured = self.configured_backend_info()?;
+    fn preflight_warnings(
+        &self,
+        runtime: &BackendRuntimeInfo,
+        configured: &ConfiguredBackendInfo,
+    ) -> Result<Vec<String>, ClientError> {
         let mut warnings = Vec::new();
         if runtime.verification_status == BackendVerificationStatus::Historical {
             warnings.push(format!("runtime planning is historical (last verified at Unix {}); live backend is unavailable", runtime.observed_at_unix_secs));
@@ -911,13 +934,21 @@ impl TranslationClient {
                 }
             }
         }
-        if !self.inner.config.is_general_translation()
-            && configured.sampler_overrides.uses_any_server_defaults()
+        Ok(warnings)
+    }
+
+    fn log_incomplete_sampler_defaults(
+        &self,
+        runtime: &BackendRuntimeInfo,
+        configured: &ConfiguredBackendInfo,
+    ) {
+        // Missing defaults affect cache attestation only. An advertised wire-key
+        // mismatch is a strict warning in preflight_warnings for both paths.
+        if runtime.verification_status != BackendVerificationStatus::Unverified
+            && !self.inner.config.is_general_translation()
             && !runtime.sampler_defaults.is_complete()
+            && configured.sampler_overrides.uses_any_server_defaults()
         {
-            // Informational: incomplete /props sampler metadata only means hymt
-            // cannot attest service-owned defaults for cache verification. Request
-            // construction still omits those fields (server defaults apply).
             eprintln!(
                 "debug: service-owned sampler defaults are incomplete in runtime metadata \
                  (temperature={:?}, top_p={:?}, top_k={:?}, min_p={:?}, \
@@ -930,7 +961,6 @@ impl TranslationClient {
                 runtime.sampler_defaults.repeat_last_n,
             );
         }
-        Ok(warnings)
     }
 
     /// Query llama.cpp's `/props` endpoint for its service-owned sampler defaults.
@@ -1051,6 +1081,7 @@ impl TranslationClient {
                 .map_err(|_| ClientError::SemaphoreClosed)?;
             return Ok(ReceiverStream::new(rx));
         }
+        self.enforce_named_strict_preflight().await?;
         let _ = self.inner.config.maybe_reload();
 
         let permit = Arc::clone(&self.inner.semaphore)
@@ -1137,6 +1168,7 @@ impl TranslationClient {
             }
             return Ok(ReceiverStream::new(rx));
         }
+        self.enforce_named_strict_preflight().await?;
         let _ = self.inner.config.maybe_reload();
         let permit = Arc::clone(&self.inner.semaphore)
             .acquire_owned()

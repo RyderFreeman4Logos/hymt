@@ -4,6 +4,15 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hymt_cache::history::HistoryDB;
+use hymt_client::{ClientError, TranslationClient};
+use hymt_core::config::HotConfig;
+use hymt_core::runtime::BackendVerificationStatus;
+use hymt_core::templates::{PromptOpts, TemplateType};
+use hymt_segment::Segmenter;
+use hymt_translate::batch::{build_batch_plan, BatchPlanOpts};
+use hymt_translate::doc_translate::{run_doc_translation, DocTranslationOpts};
+use hymt_translate::translate::{translate_text, TranslationCtx};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -587,4 +596,246 @@ async fn named_local_profile_isolates_requests_and_rejects_incomplete_responses(
         }
     }
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn named_strict_snapshot_rejects_live_translation_and_planning_before_post() {
+    let fixture = Fixture::with_responder(|request| {
+        if request.starts_with("GET /v1/models ") {
+            (200, "", json!({"data":[{"id":"other"}]}))
+        } else {
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            (200, "", json!({
+                "model":"fixture",
+                "choices":[{"finish_reason":"stop","message":{"role":"assistant","content":REPLY}}],
+            }))
+        }
+    }).await;
+    fixture.configure_named("fixture", 1024);
+    let config =
+        HotConfig::named_from_path(fixture.root.join(".config/hymt/config.toml"), "local").unwrap();
+    let inspecting = TranslationClient::new(config.clone()).unwrap();
+    let diagnostic = inspecting.inspect_backend().await.unwrap();
+    assert_eq!(
+        diagnostic.runtime.verification_status,
+        BackendVerificationStatus::Unverified
+    );
+    let inspected = config.detached_snapshot();
+    assert!(matches!(
+        inspecting.preflight_backend().await,
+        Err(ClientError::BackendPreflight(_))
+    ));
+    let rejected = config.detached_snapshot();
+    let client = TranslationClient::new(inspected.clone()).unwrap();
+    let history = HistoryDB::new(fixture.root.join("strict.db"));
+    let segmenter = Segmenter::fallback();
+    let template = TemplateType::Default;
+    let prompt_opts = PromptOpts::default();
+    let ctx = TranslationCtx {
+        config: &inspected,
+        client: &client,
+        segmenter: &segmenter,
+        history: &history,
+        cache_enabled: false,
+    };
+    let text = translate_text(SOURCE, "zh", &template, &prompt_opts, &ctx).await;
+    let batch = build_batch_plan(
+        &fixture.root.join("source"),
+        &rejected,
+        &client,
+        &segmenter,
+        &history,
+        &BatchPlanOpts {
+            output_dir: None,
+            target_lang: "zh",
+            template: &template,
+            prompt_opts: &prompt_opts,
+            recursive: false,
+            explicit_target: true,
+            concurrency_override: None,
+            no_cache: true,
+        },
+    )
+    .await;
+    let doc_input = fixture.root.join("input.md");
+    let doc_output = fixture.root.join("output.md");
+    std::fs::write(&doc_input, SOURCE).unwrap();
+    let doc = run_doc_translation(
+        &doc_input,
+        &DocTranslationOpts {
+            target_lang: "zh",
+            config: &rejected,
+            client: &client,
+            segmenter: &segmenter,
+            history: &history,
+            output_path: Some(&doc_output),
+            output_dir: None,
+            recursive: false,
+            template: &template,
+            prompt_opts: &prompt_opts,
+            explicit_target: true,
+            cache_enabled: false,
+        },
+    )
+    .await;
+    let raw = client.translate_with_completion(SOURCE).await;
+    let requests = fixture.requests.lock().unwrap();
+    let methods = requests
+        .iter()
+        .map(|request| request.lines().next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        ["GET /v1/models HTTP/1.1"],
+        "text={text:?}, batch accepted={}, document={doc:?}, raw accepted={}",
+        batch.is_ok(),
+        raw.is_ok()
+    );
+    let strict_failure = |error: &anyhow::Error| {
+        matches!(
+            error.downcast_ref::<ClientError>(),
+            Some(ClientError::BackendPreflight(_))
+        )
+    };
+    assert!(text.is_err_and(|err| strict_failure(&err)));
+    assert!(batch.is_err_and(|err| strict_failure(&err)));
+    assert!(doc.is_err_and(|err| strict_failure(&err)));
+    assert!(matches!(raw, Err(ClientError::BackendPreflight(_))));
+    assert!(!doc_output.exists());
+}
+
+#[tokio::test]
+async fn named_strict_admissible_snapshot_reuses_inspection_without_extra_get() {
+    let fixture = Fixture::with_responder(|request| {
+        if request.starts_with("GET /v1/models ") {
+            (200, "", json!({"data":[{"id":"fixture"}]}))
+        } else {
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            (200, "", json!({"model":"fixture","choices":[{"finish_reason":"stop","message":{"content":REPLY}}]}))
+        }
+    }).await;
+    fixture.configure_named("fixture", 1024);
+    let config =
+        HotConfig::named_from_path(fixture.root.join(".config/hymt/config.toml"), "local").unwrap();
+    TranslationClient::new(config.clone())
+        .unwrap()
+        .inspect_backend()
+        .await
+        .unwrap();
+    let config = config.detached_snapshot();
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let history = HistoryDB::new(fixture.root.join("strict.db"));
+    let ctx = TranslationCtx {
+        config: &config,
+        client: &client,
+        segmenter: &Segmenter::fallback(),
+        history: &history,
+        cache_enabled: false,
+    };
+    let output = translate_text(
+        SOURCE,
+        "zh",
+        &TemplateType::Default,
+        &PromptOpts::default(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.text, REPLY);
+    let requests = fixture.requests.lock().unwrap();
+    let methods = requests
+        .iter()
+        .map(|request| request.lines().next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        [
+            "GET /v1/models HTTP/1.1",
+            "POST /v1/chat/completions HTTP/1.1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn named_estimate_uses_the_offline_plan_source_budget() {
+    let fixture = Fixture::with_responder(|request| {
+        assert!(request.starts_with("GET /v1/models "));
+        (200, "", json!({"data":[{"id":"local-fixture"}]}))
+    })
+    .await;
+    std::fs::write(
+        fixture.root.join(".config/hymt/config.toml"),
+        format!(
+            r#"
+[endpoint]
+url = "{url}"
+backend = "openai_compatible"
+model = "local-fixture"
+
+[backend]
+per_request_context = 2066
+
+[translation]
+max_output_tokens = 1000
+max_source_tokens_per_segment = 50
+
+[profiles.local.endpoint]
+url = "{url}"
+backend = "openai_compatible"
+model = "local-fixture"
+
+[profiles.local.backend]
+per_request_context = 2066
+
+[profiles.local.translation]
+max_output_tokens = 1000
+"#,
+            url = fixture.endpoint
+        ),
+    )
+    .unwrap();
+    let (ok, _, ordinary) = fixture
+        .run("ordinary", &["estimate", "380", "-l", "zh"])
+        .await;
+    assert!(ok, "{ordinary}");
+    assert!(
+        ordinary.contains("estimated segments: 2, ~200 chars/segment"),
+        "{ordinary}"
+    );
+    let (ok, _, named) = fixture
+        .run(
+            "named",
+            &["estimate", "380", "--profile", "local", "-l", "zh"],
+        )
+        .await;
+    assert!(ok, "{named}");
+    let source = "a".repeat(380);
+    let (ok, output, stderr) = fixture
+        .run(
+            "plan",
+            &[
+                "--plan-json",
+                "--force-translate-all",
+                "--profile",
+                "local",
+                "-l",
+                "zh",
+                &source,
+            ],
+        )
+        .await;
+    assert!(ok, "{stderr}");
+    let plan: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(plan["segments"], 4);
+    assert_eq!(plan["budget"]["counting"], "approximate");
+    assert_eq!(
+        plan["budget"]["input_tokens"],
+        json!([1066, 1066, 1066, 1066])
+    );
+    assert!(plan["runtime"].is_null());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    assert!(
+        named.contains("estimated segments: 4, ~95 chars/segment"),
+        "{named}"
+    );
 }

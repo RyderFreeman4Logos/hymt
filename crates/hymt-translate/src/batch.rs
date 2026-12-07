@@ -130,6 +130,8 @@ pub async fn build_batch_plan(
 ) -> Result<BatchPlan> {
     config.maybe_reload()?;
     let mut snapshot = config.detached_snapshot();
+    let mut named_preflight_pending =
+        snapshot.named_profile().is_some() && snapshot.strict_backend_preflight();
     let concurrency = opts
         .concurrency_override
         .unwrap_or_else(|| snapshot.concurrency())
@@ -244,7 +246,20 @@ pub async fn build_batch_plan(
             }
         }
 
-        if (snapshot.strict_backend_preflight() || client.has_deferred_preflight())
+        if named_preflight_pending {
+            client
+                .with_config(snapshot.clone())?
+                .enforce_named_strict_preflight()
+                .await?;
+            // A fresh probe on the snapshot can also serve later batch execution.
+            if let (None, Some(runtime)) = (
+                config.backend_runtime_info(),
+                snapshot.backend_runtime_info(),
+            ) {
+                config.set_backend_runtime_info_if_generation(snapshot.generation(), runtime);
+            }
+            named_preflight_pending = false;
+        } else if (snapshot.strict_backend_preflight() || client.has_deferred_preflight())
             && snapshot.backend_runtime_info().is_none()
         {
             client.preflight_backend().await?.report_warnings();
