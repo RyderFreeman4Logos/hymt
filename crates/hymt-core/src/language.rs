@@ -135,9 +135,8 @@ pub fn detect_target_language(text: &str, target_lang: &str) -> Option<LanguageD
 
 /// Determines the effective target language for a document.
 ///
-/// When `explicit_target` is `true`, `requested_target_lang` is returned
-/// unchanged. Otherwise the document is analyzed: if it appears to already be
-/// predominantly in `primary_lang`, the `secondary_lang` is chosen.
+/// Explicit targets take precedence. Automatic selection uses the same
+/// CJK-only heuristic as [`resolve_target_language_with_reason`].
 pub fn resolve_target_language(
     text: &str,
     requested_target_lang: &str,
@@ -145,16 +144,71 @@ pub fn resolve_target_language(
     secondary_lang: &str,
     explicit_target: bool,
 ) -> String {
+    resolve_target_language_with_reason(
+        text,
+        requested_target_lang,
+        primary_lang,
+        secondary_lang,
+        explicit_target,
+    )
+    .target
+}
+
+/// Why a target was selected by the document routing heuristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSelectionReason {
+    /// The caller supplied a target.
+    Explicit,
+    /// The configured primary is the default.
+    DefaultPrimary,
+    /// The CJK ratio exceeded the threshold for a Chinese-family primary.
+    CjkSecondary,
+}
+
+/// Effective target and evidence about the routing decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetLanguageResolution {
+    /// Canonical code for recognized targets, otherwise the trimmed request.
+    pub target: String,
+    /// Which selector determined the target.
+    pub reason: TargetSelectionReason,
+    /// Detection was unavailable, sparse, or counted both CJK and other characters.
+    pub uncertain: bool,
+}
+
+/// Resolve the same target as [`resolve_target_language`] and explain the choice.
+///
+/// The heuristic detects character ranges and does not identify source languages.
+pub fn resolve_target_language_with_reason(
+    text: &str,
+    requested_target_lang: &str,
+    primary_lang: &str,
+    secondary_lang: &str,
+    explicit_target: bool,
+) -> TargetLanguageResolution {
     if explicit_target {
-        return canonical_or_requested(requested_target_lang);
+        return TargetLanguageResolution {
+            target: canonical_or_requested(requested_target_lang),
+            reason: TargetSelectionReason::Explicit,
+            uncertain: false,
+        };
     }
     let detection = detect_target_language(text, primary_lang);
-    if let Some(d) = detection {
-        if d.target_ratio > TARGET_PARAGRAPH_RATIO {
-            return canonical_or_requested(secondary_lang);
-        }
+    let uncertain = detection.as_ref().is_none_or(|d| {
+        d.analyzed_chars < MIN_TARGET_PARAGRAPH_ANALYZED_CHARS
+            || (d.target_ratio > 0.0 && d.target_ratio < 1.0)
+    });
+    let (target, reason) = if detection.is_some_and(|d| d.target_ratio > TARGET_PARAGRAPH_RATIO) {
+        (secondary_lang, TargetSelectionReason::CjkSecondary)
+    } else {
+        (primary_lang, TargetSelectionReason::DefaultPrimary)
+    };
+    TargetLanguageResolution {
+        target: canonical_or_requested(target),
+        reason,
+        uncertain,
     }
-    canonical_or_requested(primary_lang)
 }
 
 fn is_short_code_like_paragraph(text: &str) -> bool {
