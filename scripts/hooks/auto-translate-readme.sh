@@ -16,10 +16,10 @@ changed_files="$(git diff-tree --no-commit-id --name-only -r "${readme_trigger_c
   echo "post-commit: could not inspect triggering commit; skipping auto-translation." >&2
   exit 0
 }
-if ! printf '%s\n' "${changed_files}" | grep -qx "README.md"; then
+if ! grep -qx "README.md" <<<"${changed_files}"; then
   exit 0
 fi
-if printf '%s\n' "${changed_files}" | grep -qx "README.zh-cn.md"; then
+if grep -qx "README.zh-cn.md" <<<"${changed_files}"; then
   echo "post-commit: README.zh-cn.md changed manually; skipping auto-translation." >&2
   exit 0
 fi

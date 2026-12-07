@@ -12,7 +12,7 @@ path = "src/main.rs"
 default = ["telegram"]
 # Optional Telegram bot long-poll subcommand (`hymt telegram`).
 # Disable with: cargo install --path crates/hymt-cli --no-default-features
-telegram = ["dep:reqwest", "dep:serde", "dep:serde_json"]
+telegram = ["dep:reqwest", "dep:serde"]
 
 [dependencies]
 hymt-core = { path = "../hymt-core" }
@@ -25,7 +25,4 @@ tokio = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"], optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { version = "1", optional = true }
-
-[dev-dependencies]
-serde_json = "1.0"
+serde_json = "1"

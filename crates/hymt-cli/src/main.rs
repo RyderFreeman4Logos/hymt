@@ -1,3 +1,4 @@
+mod language_command;
 mod zsh_plugin;
 
 #[cfg(feature = "telegram")]
@@ -39,6 +40,7 @@ use hymt_translate::{ReadableConfigTranslation, TomlTranslation};
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "config",
     "backend",
+    "language",
     "man",
     "info",
     "exec",
@@ -205,6 +207,9 @@ enum Cmd {
     Config(ConfigArgs),
     /// Inspect configured backend values and live service capabilities
     Backend(BackendArgs),
+    /// Resolve or list translation targets offline
+    #[command(subcommand)]
+    Language(language_command::LanguageCommand),
     /// Translate a man page and display it in a pager
     Man(ManArgs),
     /// Translate an info page and display it in a pager
@@ -563,15 +568,27 @@ async fn run() -> Result<()> {
         .map(|s| KNOWN_SUBCOMMANDS.contains(&s))
         .unwrap_or(false);
 
-    let cli = if is_known_sub || first.is_none() {
-        // Normal clap parsing — first positional is a subcommand or no args given.
-        Cli::parse_from(std::iter::once(program).chain(raw))
+    let is_language_command = first == Some("language");
+    let args = if is_known_sub || first.is_none() {
+        raw
     } else {
         // The first positional is text to translate; reorder so flags come first.
-        let mut reordered = vec![program];
-        reordered.extend(reorder_for_translation(&raw));
-        Cli::parse_from(reordered)
+        reorder_for_translation(&raw)
     };
+    let cli = match Cli::try_parse_from(std::iter::once(program).chain(args)) {
+        Ok(cli) => cli,
+        Err(error) if is_language_command && error.use_stderr() => {
+            return language_command::invalid_arguments();
+        }
+        Err(error) => error.exit(),
+    };
+
+    if let Some(Cmd::Language(command)) = &cli.cmd {
+        if cli.plan {
+            return language_command::invalid_arguments();
+        }
+        return command.run(cli.lang.as_deref());
+    }
 
     if cli.plan
         && !matches!(
@@ -762,6 +779,7 @@ async fn run() -> Result<()> {
         }
         Some(Cmd::Config(args)) => run_config(args, &config),
         Some(Cmd::Backend(args)) => run_backend(args, &config).await,
+        Some(Cmd::Language(_)) => unreachable!("language commands run before runtime setup"),
         Some(Cmd::Man(args)) => {
             run_man(
                 args,
@@ -933,6 +951,7 @@ fn should_run_llama_cpp_props_diagnostic(command: Option<&Cmd>) -> bool {
         Some(Cmd::Config(_))
         | Some(Cmd::TranslateConfig(_))
         | Some(Cmd::Backend(_))
+        | Some(Cmd::Language(_))
         | Some(Cmd::Tokenizer(_))
         | Some(Cmd::Estimate(_))
         | Some(Cmd::History(_))

@@ -440,12 +440,8 @@ pub fn language_spec_for_profile(
     code: &str,
     profile: ModelProfile,
 ) -> Result<&'static LanguageSpec, CoreError> {
-    if profile == ModelProfile::HyMt3_7b {
-        return language_spec(code);
-    }
-
     let normalized = normalize_alias(code);
-    let supported = &LANGUAGE_SPECS[..HY_MT2_LANGUAGE_COUNT];
+    let supported = language_specs_for_profile(profile);
     supported
         .iter()
         .find(|spec| spec.aliases.contains(&normalized.as_str()))
@@ -453,6 +449,15 @@ pub fn language_spec_for_profile(
             code: code.trim().to_owned(),
             supported: format_language_codes(supported),
         })
+}
+
+/// Return the canonical targets accepted by the selected profile, in registry order.
+pub fn language_specs_for_profile(profile: ModelProfile) -> &'static [LanguageSpec] {
+    if profile == ModelProfile::HyMt3_7b {
+        LANGUAGE_SPECS
+    } else {
+        &LANGUAGE_SPECS[..HY_MT2_LANGUAGE_COUNT]
+    }
 }
 
 /// Normalize a supported language code to its canonical BCP-47 spelling.

@@ -196,6 +196,23 @@ hymt CHANGELOG.md -l fr -o CHANGELOG.fr.md
 
 语言代码不区分大小写，`_` 会归一化为 `-`。`zh-CN` 和 `zh_CN` 对应 `zh`，`zh-TW` 和 `zh_Hant` 对应 `zh-Hant`。`zh`、`zh-Hant` 和 `yue` 共用中文 CJK 处理规则。Hy-MT2 和通用配置支持上面列出的 38 种目标语言。Hy-MT3 7B 增加腾讯模型卡中的 64 种语言，共支持 102 种。上游代码 `zh-TR` 对应内部代码 `zh-Hant` 和文件名后缀 `zh-hant`。
 
+### 离线解析目标语言
+
+```bash
+printf '%s\n' 'Episode transcript' | hymt language resolve --json
+hymt language resolve --json --file episode.txt
+hymt language resolve --json -l zh_TW 'Episode transcript'
+hymt language list --json
+```
+
+可对整份转录稿运行一次 `resolve`，为所有发言选定同一个目标语言。输入采用 UTF-8，可以来自 `--file` 指定的文件、以空格连接的位置参数，或在两者均省略时来自标准输入。位置参数以连字符开头时，请先加 `--`。两条命令均在启动时读取常规配置，无需后端、凭据或分词器。
+
+成功响应包含 `schema_version: 1` 和当前 `profile` 标识。`list` 按注册表顺序返回 `languages`。`resolve` 返回配置中的 `primary`、`secondary` 字符串，以及选中的 `target`。每个语言条目包含规范语言代码 `code`、不带前导点的文件后缀 `file_suffix`，以及英文显示名称 `display_name`。后续翻译时可将 `target.code` 传给 `-l`。
+
+有效的 `-l` 将 `reason` 设为 `explicit`。主语言属于中文语系且 CJK 字符占比超过阈值时，选用次语言并返回 `cjk_secondary`。其余情况选用主语言并返回 `default_primary`。采用默认的 `zh` 和 `en` 时，英文输入选择中文，以 CJK 字符为主的输入选择英文。自动选择时，若样本为空、过短、混用 CJK 与其他字符，或主语言不属于中文语系，`uncertain` 为真。该启发式方法依据字符范围计数，无法识别源语言，也无法可靠区分中文、日文和韩文。
+
+调用方应检查 `schema_version: 1`，并允许该版本增加字段。命令出错时，标准输出包含一个 JSON 对象，其中有 `schema_version` 和 `error`（包含 `code` 和 `message`）。退出状态非零，诊断写入标准错误。稳定的错误代码包括 `invalid_arguments`、`invalid_utf8`、`input_read_failed`、`config_error` 和 `unsupported_language`。
+
 ### 保持流畅的流媒体体验
 
 流式传输默认是启用的。这意味着你可以继续使用常规的shell管道。

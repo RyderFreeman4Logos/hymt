@@ -196,6 +196,23 @@ All prompt construction, validation, detection, output filenames, CLI estimates,
 
 Codes are case-insensitive and normalize `_` to `-`: `zh-CN`/`zh_CN` resolve to `zh`, while `zh-TW`/`zh_Hant` resolve to `zh-Hant`. `zh`, `zh-Hant`, and `yue` share Chinese-family CJK handling; Hy-MT2 and Generic accept the original 38 targets. Hy-MT3 7B adds the 64 languages in Tencent’s model card. The upstream spelling `zh-TR` resolves to the internal `zh-Hant` code and `zh-hant` filename suffix.
 
+### Resolve target languages offline
+
+```bash
+printf '%s\n' 'Episode transcript' | hymt language resolve --json
+hymt language resolve --json --file episode.txt
+hymt language resolve --json -l zh_TW 'Episode transcript'
+hymt language list --json
+```
+
+Use `resolve` once on a complete transcript to choose a target for all its turns. It reads UTF-8 from `--file`, positional words joined by spaces, or stdin when neither is supplied. Pass `--` before positional text that starts with a hyphen. Both commands read the usual config at startup and run without a backend, credentials, or a tokenizer.
+
+Successful responses contain `schema_version: 1` and the active `profile` ID. `list` returns `languages` in registry order. `resolve` returns the configured `primary` and `secondary` strings plus the selected `target`. Each language entry has a canonical `code`, a `file_suffix` without a leading dot, and an English `display_name`. Use `target.code` as the value of `-l` on subsequent translation calls.
+
+The `reason` is `explicit` for a valid `-l` override, `cjk_secondary` when a Chinese-family primary triggers the CJK threshold, or `default_primary` otherwise. With the default `zh` and `en`, English input selects Chinese and predominantly CJK input selects English. Automatic results set `uncertain` for empty or sparse samples, mixed CJK and other characters, or a primary outside the Chinese family. The heuristic counts character ranges and cannot identify source languages or distinguish Chinese, Japanese, and Korean reliably.
+
+Consumers should check for `schema_version: 1` and tolerate added fields within that version. On a command error, stdout contains one JSON object with `schema_version` and `error` (`code` and `message`). The exit status is nonzero and stderr carries the diagnostic. Stable codes are `invalid_arguments`, `invalid_utf8`, `input_read_failed`, `config_error`, and `unsupported_language`.
+
 ### Keep streaming friendly
 
 Streaming is enabled by default. That means you can keep normal shell pipes:

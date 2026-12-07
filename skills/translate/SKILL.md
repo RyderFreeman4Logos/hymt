@@ -86,6 +86,8 @@ Template-specific options:
 - `hymt config show`
 - `hymt config path`
 - `hymt config edit`
+- `hymt language resolve --json [--file <PATH> | TEXT...] [-l <lang>]` — resolve one target offline for a whole input. Reads stdin when input is omitted. Check `schema_version` and use `target.code` for later translations.
+- `hymt language list --json` — list canonical codes, file suffixes, and names for the active profile offline
 - `hymt backend inspect` — query the selected service without printing credentials; compare configured and resolved backend state
 - `hymt tokenizer download [--force]`
 - `hymt telegram` — long-poll CN↔EN Telegram bot until SIGINT or SIGTERM (default cargo feature; requires `[telegram].enabled = true` and a bot token). Text and documents use the same default-template translation path as the CLI; replies may be split or truncated at Telegram's message limit.
