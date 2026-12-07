@@ -113,6 +113,12 @@ fn language_contract_resolves_stdin_file_and_positional_input() {
     );
     assert_eq!(from_file["reason"], "cjk_secondary");
     assert_eq!(from_file["uncertain"], false);
+    for literal in ["-l", "--help"] {
+        assert_eq!(
+            fixture.success(&[RESOLVE, &["--", literal]].concat(), b""),
+            fixture.success(RESOLVE, literal.as_bytes()),
+        );
+    }
 
     for (args, code, reason) in [
         (["中文", "English"], "zh", "default_primary"),
@@ -182,6 +188,11 @@ fn language_contract_reports_errors_without_echoing_input_or_config() {
     fixture.error(RESOLVE, b"PRIVATE\xff", "invalid_utf8");
     fixture.error(
         &[RESOLVE, &["--file", "PRIVATE"]].concat(),
+        b"",
+        "input_read_failed",
+    );
+    fixture.error(
+        &[RESOLVE, &["--file", "."]].concat(),
         b"",
         "input_read_failed",
     );
