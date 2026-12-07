@@ -1848,6 +1848,11 @@ impl HotConfig {
     where
         F: FnOnce(&mut toml::map::Map<String, toml::Value>),
     {
+        if self.named_profile().is_some() {
+            return Err(CoreError::Config(
+                "open the ordinary config to update Telegram settings".into(),
+            ));
+        }
         self.maybe_reload()?;
         let mut root = {
             let state = self.state.read().unwrap();
@@ -2973,6 +2978,43 @@ mode = "groups"
         assert!(!cfg.add_telegram_owner(42).unwrap());
         assert!(cfg.add_telegram_owner(99).unwrap());
         assert_eq!(cfg.telegram_owners(), vec![42, 99]);
+    }
+
+    #[test]
+    fn named_profile_cannot_persist_telegram_settings() {
+        let path = temp_config_path("tg_named_read_only");
+        let original = r#"[endpoint]
+backend = "llama_cpp"
+url = "http://127.0.0.1:1111/v1"
+model = "ordinary"
+
+[profiles.local.endpoint]
+backend = "openai_compatible"
+url = "http://127.0.0.1:2222/v1"
+model = "selected"
+
+[profiles.local.backend]
+per_request_context = 8192
+
+[profiles.local.translation]
+max_output_tokens = 1024
+"#;
+        fs::write(&path, original).unwrap();
+        let named = HotConfig::named_from_path(&path, "local").unwrap();
+        assert_eq!(named.model(), "selected");
+
+        let owner = named.add_telegram_owner(42);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(owner.is_err());
+        assert!(named.add_telegram_group(-42).is_err());
+        assert!(named.ensure_telegram_claim_password().is_err());
+        assert!(named.regenerate_telegram_claim_password().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let ordinary = HotConfig::from_path(&path).unwrap();
+        assert!(ordinary.add_telegram_owner(42).unwrap());
+        assert_eq!(ordinary.model(), "ordinary");
+        assert_eq!(ordinary.telegram_owners(), vec![42]);
     }
 
     #[test]
