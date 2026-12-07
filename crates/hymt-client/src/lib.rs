@@ -11,7 +11,6 @@ mod general;
 mod retry;
 mod strict_runtime;
 use retry::RetryBudget;
-use strict_runtime::NamedRuntime;
 
 use futures_core::Stream;
 use hymt_core::completeness::CompletionTermination;
@@ -409,7 +408,6 @@ struct Inner {
     semaphore: Arc<Semaphore>,
     concurrency: usize,
     runtime_cache: Mutex<Option<RuntimeCacheEntry>>,
-    named_runtime: Option<Arc<NamedRuntime>>,
 }
 
 // ── TranslationClient ─────────────────────────────────────────────────────────
@@ -445,7 +443,6 @@ impl TranslationClient {
         config.generation_backend()?;
         let concurrency = concurrency.max(1);
         let http = Self::http_client(&config)?;
-        let named_runtime = NamedRuntime::for_config(&config);
         Ok(Self {
             cache_bypass: false,
             app_cache_refresh: false,
@@ -457,7 +454,6 @@ impl TranslationClient {
                 semaphore: Arc::new(Semaphore::new(concurrency)),
                 concurrency,
                 runtime_cache: Mutex::new(None),
-                named_runtime,
             }),
         })
     }
@@ -538,11 +534,6 @@ impl TranslationClient {
         } else {
             (Self::http_client(&config)?, None)
         };
-        let named_runtime = if same_selection {
-            self.inner.named_runtime.clone()
-        } else {
-            NamedRuntime::for_config(&config)
-        };
         Ok(Self {
             cache_bypass: self.cache_bypass,
             app_cache_refresh: self.app_cache_refresh,
@@ -554,7 +545,6 @@ impl TranslationClient {
                 semaphore: Arc::clone(&self.inner.semaphore),
                 concurrency: self.inner.concurrency,
                 runtime_cache: Mutex::new(runtime_cache),
-                named_runtime,
             }),
         })
     }
@@ -572,7 +562,7 @@ impl TranslationClient {
     /// before reuse, including observations recorded by diagnostic inspection.
     /// Returns whether the named strict policy applies.
     pub async fn enforce_named_strict_preflight(&self) -> Result<bool, ClientError> {
-        if self.inner.named_runtime.is_none() {
+        if self.inner.config.live_named_observation().is_none() {
             return Ok(false);
         }
         self.preflight_backend().await?;
@@ -595,9 +585,9 @@ impl TranslationClient {
         force_refresh: bool,
         enforce_strict: bool,
     ) -> Result<BackendPreflight, ClientError> {
-        if let Some(named) = &self.inner.named_runtime {
+        if let Some(observation) = self.inner.config.live_named_observation() {
             return self
-                .named_backend_preflight(named, force_refresh, enforce_strict, true)
+                .named_backend_preflight(observation, force_refresh, enforce_strict, true)
                 .await;
         }
         let _ = self.inner.config.maybe_reload();

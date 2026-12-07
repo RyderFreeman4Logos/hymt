@@ -2,59 +2,30 @@
 
 use std::borrow::Cow;
 
+use hymt_core::config::NamedRuntimeObservation;
 use reqwest::{header::HeaderMap, RequestBuilder};
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 use super::*;
 
-pub(super) struct NamedRuntime(tokio::sync::Mutex<Option<Observation>>);
-
-struct Observation {
-    runtime: BackendRuntimeInfo,
-    started_at: Option<Instant>,
-}
-
-impl Observation {
-    fn is_current(&self) -> bool {
-        self.started_at
-            .is_none_or(|start| start.elapsed() < BACKEND_PREFLIGHT_TTL)
-            && unix_timestamp_secs()
-                .checked_sub(self.runtime.observed_at_unix_secs)
-                .is_some_and(|age| age < BACKEND_PREFLIGHT_TTL.as_secs())
-    }
-}
-
-impl NamedRuntime {
-    pub(super) fn for_config(config: &HotConfig) -> Option<Arc<Self>> {
-        (config.named_profile().is_some() && config.strict_backend_preflight()).then(|| {
-            Arc::new(Self(tokio::sync::Mutex::new(
-                config.backend_runtime_info().map(|runtime| Observation {
-                    runtime,
-                    started_at: None,
-                }),
-            )))
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) async fn age_observation(&self, age: Duration) {
-        let mut latest = self.0.lock().await;
-        let latest = latest.as_mut().unwrap();
-        latest.runtime.observed_at_unix_secs = unix_timestamp_secs() - age.as_secs();
-    }
+fn is_current(observation: &NamedRuntimeObservation) -> bool {
+    observation.started_at.elapsed() < BACKEND_PREFLIGHT_TTL
+        && unix_timestamp_secs()
+            .checked_sub(observation.runtime.observed_at_unix_secs)
+            .is_some_and(|age| age < BACKEND_PREFLIGHT_TTL.as_secs())
 }
 
 impl TranslationClient {
     pub(super) async fn named_backend_preflight(
         &self,
-        named: &NamedRuntime,
+        observation: &Mutex<Option<NamedRuntimeObservation>>,
         force_refresh: bool,
         enforce_strict: bool,
         publish: bool,
     ) -> Result<BackendPreflight, ClientError> {
-        let mut latest = named.0.lock().await;
+        let mut latest = observation.lock().await;
         let configured = self.configured_backend_info()?;
-        let fresh_probe = force_refresh || !latest.as_ref().is_some_and(Observation::is_current);
+        let fresh_probe = force_refresh || !latest.as_ref().is_some_and(is_current);
         if fresh_probe {
             // Drop the old lease before I/O, including when a refresh is cancelled.
             *latest = None;
@@ -78,9 +49,9 @@ impl TranslationClient {
                     headers,
                 )
                 .await;
-            *latest = Some(Observation {
+            *latest = Some(NamedRuntimeObservation {
                 runtime,
-                started_at: Some(started_at),
+                started_at,
             });
         }
         let observation = latest.as_ref().ok_or_else(|| {
@@ -106,7 +77,7 @@ impl TranslationClient {
         {
             return Err(ClientError::NamedRuntimeChanged);
         }
-        if enforce_strict && !observation.is_current() {
+        if enforce_strict && !is_current(observation) {
             return Err(ClientError::BackendPreflight(
                 "runtime observation expired before dispatch".to_owned(),
             ));
@@ -117,7 +88,7 @@ impl TranslationClient {
     /// Freeze the admitted runtime for planning, request construction and cache identity.
     /// Live dispatch can refresh its evidence without replacing these request settings.
     pub fn pin_named_runtime(self) -> Result<Self, ClientError> {
-        if self.inner.named_runtime.is_none() || self.pinned_named_runtime {
+        if self.inner.config.live_named_observation().is_none() || self.pinned_named_runtime {
             return Ok(self);
         }
         let mut pinned = self.with_config(self.inner.config.detached_snapshot())?;
@@ -126,7 +97,7 @@ impl TranslationClient {
     }
 
     pub(super) async fn prepare_completion_client(&self) -> Result<Cow<'_, Self>, ClientError> {
-        if self.inner.named_runtime.is_none() || self.pinned_named_runtime {
+        if self.inner.config.live_named_observation().is_none() || self.pinned_named_runtime {
             return Ok(Cow::Borrowed(self));
         }
         // Raw client callers have no admitted translation plan. Capture their scope
@@ -151,8 +122,8 @@ impl TranslationClient {
             .post(url)
             .headers(headers.clone())
             .json(payload);
-        if let Some(named) = &self.inner.named_runtime {
-            self.named_backend_preflight(named, false, true, false)
+        if let Some(observation) = self.inner.config.live_named_observation() {
+            self.named_backend_preflight(observation, false, true, false)
                 .await?;
         }
         Ok(request)

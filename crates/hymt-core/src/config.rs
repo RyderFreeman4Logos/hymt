@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
+use tokio::{sync::Mutex, time::Instant};
 
 use crate::error::CoreError;
 use crate::language::DocumentTranslationPolicy;
@@ -825,6 +826,19 @@ impl ConfigState {
     }
 }
 
+#[derive(Debug)]
+struct NamedSelection {
+    name: String,
+    live_observation: Mutex<Option<NamedRuntimeObservation>>,
+}
+
+/// Backend facts from a live probe and the monotonic start of that probe.
+#[derive(Debug)]
+pub struct NamedRuntimeObservation {
+    pub runtime: BackendRuntimeInfo,
+    pub started_at: Instant,
+}
+
 /// Hot-reloadable TOML configuration.
 ///
 /// `[endpoint].profile` is pinned when this object is created so a running
@@ -834,7 +848,7 @@ pub struct HotConfig {
     path: PathBuf,
     state: Arc<RwLock<ConfigState>>,
     detached: bool,
-    named_profile: Option<Arc<str>>,
+    named_selection: Option<Arc<NamedSelection>>,
 }
 
 impl HotConfig {
@@ -873,7 +887,12 @@ impl HotConfig {
             path,
             state: Arc::new(RwLock::new(ConfigState::empty())),
             detached: name.is_some(),
-            named_profile: name.map(Arc::from),
+            named_selection: name.map(|name| {
+                Arc::new(NamedSelection {
+                    name: name.to_owned(),
+                    live_observation: Mutex::new(None),
+                })
+            }),
         };
         if name.is_none() {
             cfg.ensure_exists()?;
@@ -889,12 +908,14 @@ impl HotConfig {
 
     /// Copy one coherent configuration and runtime state for a translation invocation.
     /// The copy cannot reload from disk; later live reloads affect only later invocations.
+    /// A named snapshot shares live admission with its selection, while retaining its own
+    /// planning and cache provenance.
     pub fn detached_snapshot(&self) -> Self {
         Self {
             path: self.path.clone(),
             state: Arc::new(RwLock::new(self.state.read().unwrap().clone())),
             detached: true,
-            named_profile: self.named_profile.clone(),
+            named_selection: self.named_selection.clone(),
         }
     }
 
@@ -983,12 +1004,23 @@ impl HotConfig {
 
     /// Name explicitly selected for this invocation, if any.
     pub fn named_profile(&self) -> Option<&str> {
-        self.named_profile.as_deref()
+        self.named_selection
+            .as_ref()
+            .map(|named| named.name.as_str())
+    }
+
+    /// Single live observation slot for strict clients opened on this named selection.
+    /// Hold the lock across refresh and admission. Local runtime snapshots are for
+    /// planning and replay and never seed this slot.
+    pub fn live_named_observation(&self) -> Option<&Mutex<Option<NamedRuntimeObservation>>> {
+        let named = self.named_selection.as_deref()?;
+        self.strict_backend_preflight()
+            .then_some(&named.live_observation)
     }
 
     /// Whether both configs are ordinary or descend from the same opened named selection.
     pub fn shares_named_selection(&self, other: &Self) -> bool {
-        match (&self.named_profile, &other.named_profile) {
+        match (&self.named_selection, &other.named_selection) {
             (None, None) => true,
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             _ => false,
@@ -997,7 +1029,7 @@ impl HotConfig {
 
     /// Named general translation uses the generic tokenizer path and its own prompt.
     pub fn is_general_translation(&self) -> bool {
-        self.named_profile.is_some() && self.model_profile().is_ok_and(ModelProfile::is_generic)
+        self.named_selection.is_some() && self.model_profile().is_ok_and(ModelProfile::is_generic)
     }
 
     pub fn prompt_schema(&self) -> &'static str {
@@ -1637,7 +1669,7 @@ impl HotConfig {
     fn load_from_disk(&self) -> Result<(), CoreError> {
         let content = std::fs::read_to_string(&self.path)?;
         let mut data: toml::Table = toml::from_str(&content).map_err(|error| {
-            if self.named_profile.is_some() {
+            if self.named_selection.is_some() {
                 CoreError::Config("could not parse TOML for named profile".to_owned())
             } else {
                 CoreError::Config(format!("{}: {error}", self.path.display()))

@@ -276,13 +276,50 @@ const FIXTURE_COMPLETION: &str = r#"{"model":"fixture","choices":[{"finish_reaso
 
 async fn expire_fixture_observation(client: &TranslationClient) {
     // Age wall-clock evidence while keeping the monotonic refresh slot young.
-    client
+    let mut latest = client
         .inner
-        .named_runtime
-        .as_ref()
+        .config
+        .live_named_observation()
         .unwrap()
-        .age_observation(BACKEND_PREFLIGHT_TTL)
+        .lock()
         .await;
+    latest.as_mut().unwrap().runtime.observed_at_unix_secs =
+        unix_timestamp_secs() - BACKEND_PREFLIGHT_TTL.as_secs();
+}
+
+#[tokio::test]
+async fn named_strict_independent_clients_honor_the_latest_failed_preflight() {
+    let mut fixture = DispatchFixture::new(false, 0).await;
+    let first = TranslationClient::new(fixture.config.clone()).unwrap();
+    let (initial, ()) = tokio::join!(first.inspect_backend(), async {
+        let (request, mut socket) = fixture.next().await;
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        respond_json(&mut socket, FIXTURE_MODELS).await;
+    });
+    assert!(initial.unwrap().runtime.is_verified());
+
+    let detached = fixture.config.detached_snapshot();
+    let provenance = detached.detached_snapshot();
+    let second = TranslationClient::new(fixture.config.clone()).unwrap();
+    let (failed, ()) = tokio::join!(second.refresh_backend_preflight(), async {
+        let (request, mut socket) = fixture.next().await;
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        respond_json(&mut socket, OTHER_MODELS).await;
+    });
+    assert!(matches!(failed, Err(ClientError::BackendPreflight(_))));
+
+    for client in [first, TranslationClient::new(detached).unwrap()] {
+        tokio::select! {
+            result = client.translate_with_completion("fixture source") => {
+                assert!(matches!(result, Err(ClientError::BackendPreflight(_))), "{result:?}");
+            }
+            (request, _) = fixture.next() => panic!("unexpected request after failed preflight: {request}"),
+        }
+    }
+    assert!(fixture.requests.try_recv().is_err());
+    assert!(!fixture.config.backend_runtime_info().unwrap().is_verified());
+    // The authority refuses live dispatch without retroactively changing untouched copies.
+    assert!(provenance.backend_runtime_info().unwrap().is_verified());
 }
 
 #[tokio::test]
