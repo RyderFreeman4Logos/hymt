@@ -85,6 +85,9 @@ pub(super) async fn json<T: DeserializeOwned>(
 ) -> Result<(T, HeaderMap, bool), ClientError> {
     loop {
         let response = connect(&request, budget).await?;
+        if !response.status().is_success() {
+            return Err(http_error(response.status().as_u16(), &[]));
+        }
         let headers = response.headers().clone();
         match response.bytes().await {
             Ok(body) => {

@@ -14,7 +14,7 @@ use hymt_client::TranslationClient;
 use hymt_core::config::HotConfig;
 use hymt_core::language::resolve_target_language;
 use hymt_core::language_spec::language_spec_for_profile;
-use hymt_core::templates::{PromptOpts, TemplateType, PROMPT_SCHEMA_ID};
+use hymt_core::templates::{PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 
 use crate::doc_translate::{build_output_path, target_lang_path_suffix};
@@ -309,7 +309,7 @@ pub async fn build_batch_plan(
                         template_type: template_name,
                         profile_id,
                         inference_fingerprint: inference_fingerprint.hash(),
-                        prompt_schema: PROMPT_SCHEMA_ID,
+                        prompt_schema: plan.token_budget.prompt_schema,
                         config_version: config.config_version() as i64,
                         counting_source: if segmenter.has_exact_tokenizer() {
                             "local"

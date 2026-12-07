@@ -278,6 +278,25 @@ impl BackendRuntimeInfo {
         models: &Value,
         observed_at_unix_secs: u64,
     ) -> Result<Self, String> {
+        Self::parse_openai_models(backend, models, observed_at_unix_secs, None)
+    }
+
+    /// Select the configured alias from an advertisement without retaining provider metadata.
+    pub fn from_openai_models_for(
+        backend: GenerationBackend,
+        models: &Value,
+        observed_at_unix_secs: u64,
+        expected: &str,
+    ) -> Result<Self, String> {
+        Self::parse_openai_models(backend, models, observed_at_unix_secs, Some(expected))
+    }
+
+    fn parse_openai_models(
+        backend: GenerationBackend,
+        models: &Value,
+        observed_at_unix_secs: u64,
+        expected: Option<&str>,
+    ) -> Result<Self, String> {
         let object = models
             .as_object()
             .ok_or_else(|| "/models response must be a JSON object".to_owned())?;
@@ -287,11 +306,12 @@ impl BackendRuntimeInfo {
             .ok_or_else(|| "/models response must contain a data array".to_owned())?;
         let served_model = data
             .iter()
-            .find_map(|entry| entry.get("id").and_then(Value::as_str))
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .find(|id| expected.is_none_or(|model| model == *id))
             .filter(|id| !id.is_empty())
             .map(ToOwned::to_owned)
             .ok_or_else(|| "/models response did not expose a model id".to_owned())?;
-        let model_metadata = data.first().cloned();
+        let model_metadata = expected.is_none().then(|| data.first().cloned()).flatten();
         let server_identity = identity(&[Some(&served_model)]);
 
         Ok(Self {

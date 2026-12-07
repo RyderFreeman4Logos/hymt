@@ -149,6 +149,49 @@ Set `[endpoint].profile` to match the deployed model. The recognized values and 
 
 The profile is read and **pinned at process startup**. Other config values remain hot-reloadable, but changing `[endpoint].profile` on disk is ignored by the running session; restart `hymt` to use a different profile. Segment-cache keys and translation-history records retain the canonical profile ID, so results are not shared between profiles.
 
+### Named translation profiles
+
+Add profiles to `~/.config/hymt/config.toml` once, then select one with `--profile NAME` on each run. Each profile has its own endpoint, backend and translation settings. Language and cache preferences come from the usual configuration. For a named HY-MT deployment, set its existing `endpoint.profile` and local endpoint under `profiles.NAME`.
+
+```toml
+[profiles.gb10.endpoint]
+backend = "openai_compatible"
+url = "http://100.105.4.92:18010/v1"
+model = "nokeepai/Inkling-2-Mini-Unbound"
+
+[profiles.gb10.backend]
+per_request_context = 16384
+
+[profiles.gb10.translation]
+max_output_tokens = 4096
+
+[profiles.sol.endpoint]
+backend = "openai"
+model = "gpt-6.2-sol" # Use gpt-6.2-astra in another profile if desired.
+
+[profiles.sol.backend]
+per_request_context = 32768
+
+[profiles.sol.translation]
+max_output_tokens = 8192
+reasoning_reserve_tokens = 4096
+
+[profiles.sol.inference]
+reasoning_effort = "medium"
+```
+
+```bash
+hymt --profile gb10 language resolve --json --file transcript.txt
+hymt --profile gb10 --plan-json -l zh transcript.txt
+hymt --profile gb10 -l zh --context 'Previous turn, for context only' --term 'Example=示例' transcript.txt
+hymt --profile sol -l zh transcript.txt
+```
+
+- Local URLs take a loopback, private or Tailscale-range IP, an explicit port, and the `/v1` path. The official profile sends `OPENAI_API_KEY` to the fixed OpenAI HTTPS API. Named requests disable redirects and environment proxies. Selecting `sol` for translation uses the paid service. Both Sol and Astra use Chat Completions with `max_completion_tokens` and `reasoning_effort` (`low`, `medium`, or `high`). [OpenAI GPT-6.2 migration guide](https://developers.openai.com/api/docs/guides/latest-model#update-api-and-model-parameters)
+- General profiles buffer each response, accept plain translation text and validate the API finish status. Context and glossary travel in separate data fields. `max_output_tokens` is the total completion cap. For OpenAI, `reasoning_reserve_tokens` (default half the cap) reduces the planner's estimate of available visible output. The provider controls the actual split. General profiles default to no additional source cap and estimate input from the UTF-8 byte count plus chat framing. `strict_token_budget = true` requires exact counts.
+- `--plan-json` emits schema version 1 to stdout without network access. It includes the configured model, prompt schema, budgets, and hashes of the source, prompt options and ordered request plan. `runtime: null` means this offline invocation has no runtime evidence. `hymt --profile NAME backend inspect` queries model metadata explicitly. A named general profile's cache requires a matching model advertisement for live reuse and scopes entries to the profile, model, prompt and settings. Clear the application cache after an in-place model replacement under the same advertised ID.
+- The GB10 URL and model ID were observed independently. The service manifest identified modelopt NVFP4. The example budgets are operator settings and the upstream tokenizer and deployed context capacity remain unverified. The implementation tests used offline and loopback fixtures. Live translation and quality measurements belong to [#253](https://github.com/RyderFreeman4Logos/hymt/issues/253).
+
 ### Telegram bot (`[telegram]`)
 
 Default config includes a disabled Telegram section:

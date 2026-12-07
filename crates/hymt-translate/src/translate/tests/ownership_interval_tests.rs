@@ -75,7 +75,7 @@ fn link_is_already_isolated_when_retry_reserve_exceeds_the_prompt_budget() {
     let template = TemplateType::Default;
     let segmenter = contextual_label_fixture_segmenter();
     let profile = ModelProfile::HyMt3_7b;
-    let exact_count = |prompt: &str| count_final_request(profile, &segmenter, prompt).tokens;
+    let exact_count = |prompt: &str| count_final_request(profile, &segmenter, prompt, false).tokens;
     let initial = build_prompt(source, "zh", &template, &opts).unwrap();
     let retry = prompt_for_budget(source, "zh", &template, &opts, &config).unwrap();
     assert!(retry.contains("https://example.test/a-b-c-d-e-f-g-h-i-j-k"));

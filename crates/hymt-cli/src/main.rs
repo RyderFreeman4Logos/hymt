@@ -17,9 +17,7 @@ use hymt_core::config::HotConfig;
 use hymt_core::language::{resolve_target_language, DocumentTranslationPolicy};
 use hymt_core::language_spec::{language_spec_or_none, LanguageFamily};
 use hymt_core::model_profile::ModelProfile;
-use hymt_core::templates::{
-    looks_like_cli_help_source, PromptOpts, TemplateType, PROMPT_SCHEMA_ID,
-};
+use hymt_core::templates::{looks_like_cli_help_source, PromptOpts, TemplateType};
 use hymt_segment::Segmenter;
 use hymt_translate::batch::{
     build_batch_plan, run_batch_translation, show_batch_preview, BatchPlanOpts,
@@ -30,8 +28,8 @@ use hymt_translate::exec_wrapper::{run_exec_command, ExecCommandOpts};
 use hymt_translate::precache::run_precache;
 use hymt_translate::translate::{
     plan_translation, template_options_hash, translate_file, translate_text,
-    translate_text_stream_with_mode, write_translation_output, StreamEvent, StreamOutputMode,
-    TranslationCtx, TranslationOutcome, TranslationPlan,
+    translate_text_stream_with_mode, translation_plan_provenance, write_translation_output,
+    StreamEvent, StreamOutputMode, TranslationCtx, TranslationOutcome, TranslationPlan,
 };
 use hymt_translate::{ReadableConfigTranslation, TomlTranslation};
 
@@ -81,6 +79,14 @@ struct Cli {
     /// Show a plan for text, stdin, file input, or batch without translating
     #[arg(long, global = true)]
     plan: bool,
+
+    /// Print a versioned offline translation plan for text, stdin or a file
+    #[arg(long, global = true, conflicts_with = "plan")]
+    plan_json: bool,
+
+    /// Select a named translation profile from the config for this run
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
 
     /// Enable streaming output (default: on)
     #[arg(
@@ -584,10 +590,28 @@ async fn run() -> Result<()> {
     };
 
     if let Some(Cmd::Language(command)) = &cli.cmd {
-        if cli.plan {
+        if cli.plan || cli.plan_json {
             return language_command::invalid_arguments();
         }
-        return command.run(cli.lang.as_deref());
+        return command.run(cli.lang.as_deref(), cli.profile.as_deref());
+    }
+
+    if cli.plan_json && !matches!(cli.cmd, None | Some(Cmd::Text(_))) {
+        anyhow::bail!("--plan-json supports only text, stdin and file input");
+    }
+    if cli.profile.is_some()
+        && !matches!(
+            cli.cmd,
+            None | Some(
+                Cmd::Text(_)
+                    | Cmd::Batch(_)
+                    | Cmd::TranslateDoc(_)
+                    | Cmd::Estimate(_)
+                    | Cmd::Backend(_)
+            )
+        )
+    {
+        anyhow::bail!("--profile supports text, stdin, file, batch, translate-doc, estimate, language and backend inspection");
     }
 
     if cli.plan
@@ -645,8 +669,16 @@ async fn run() -> Result<()> {
         None
     };
 
-    let config = HotConfig::new()?;
-    eprintln!("{}", profile_startup_diagnostic(config.model_profile()?));
+    let config = HotConfig::for_profile(cli.profile.as_deref())?;
+    if let Some(name) = config.named_profile() {
+        eprintln!(
+            "Translation profile {name}: {} / {}",
+            config.generation_backend()?.name(),
+            config.model()
+        );
+    } else {
+        eprintln!("{}", profile_startup_diagnostic(config.model_profile()?));
+    }
     if config.uses_legacy_generation_scalars() {
         eprintln!("{}", legacy_generation_scalars_migration_warning());
     }
@@ -677,7 +709,11 @@ async fn run() -> Result<()> {
                 | Some(Cmd::TranslateDoc(_))
                 | Some(Cmd::Exec(ExecArgs { action: None, .. }))
         );
-    if should_run_backend_preflight(cli.cmd.as_ref()) && !defer_translation_preflight {
+    if !cli.plan_json
+        && !(cli.plan && config.named_profile().is_some())
+        && should_run_backend_preflight(cli.cmd.as_ref())
+        && !defer_translation_preflight
+    {
         let preflight = TranslationClient::new(config.clone())?
             .preflight_backend()
             .await?;
@@ -723,8 +759,10 @@ async fn run() -> Result<()> {
         refresh_app_cache: cli.refresh_app_cache,
     };
     let translate_flags = TranslateFlags {
-        show_plan: cli.plan,
-        stream_output: should_stream_translation(cli.stream, cli.no_stream, cli.output.as_ref()),
+        show_plan: cli.plan || cli.plan_json,
+        plan_json: cli.plan_json,
+        stream_output: !config.is_general_translation()
+            && should_stream_translation(cli.stream, cli.no_stream, cli.output.as_ref()),
         output_path: cli.output.as_deref(),
         warn_only_completeness: cli.warn_only_completeness,
         concurrency_override,
@@ -854,6 +892,7 @@ async fn run() -> Result<()> {
                 &config,
                 TranslateFlags {
                     show_plan: cli.plan,
+                    plan_json: false,
                     stream_output: false,
                     output_path: None,
                     warn_only_completeness: cli.warn_only_completeness,
@@ -896,6 +935,14 @@ async fn run() -> Result<()> {
 fn make_segmenter(config: &HotConfig) -> Result<Segmenter> {
     let profile = config.model_profile()?;
     hymt_segment::create_segmenter(profile).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn make_plan_segmenter(config: &HotConfig, offline: bool) -> Result<Segmenter> {
+    if !offline {
+        return make_segmenter(config);
+    }
+    let path = hymt_segment::tokenizer_path(config.model_profile()?).filter(|path| path.is_file());
+    Ok(Segmenter::new(path)?)
 }
 
 #[cfg(test)]
@@ -1108,6 +1155,7 @@ impl CacheFlags {
 #[derive(Clone, Copy)]
 struct TranslateFlags<'a> {
     show_plan: bool,
+    plan_json: bool,
     stream_output: bool,
     output_path: Option<&'a Path>,
     warn_only_completeness: bool,
@@ -1197,6 +1245,32 @@ fn print_translation_plan(plan: &TranslationPlan) {
     }
 }
 
+fn report_translation_plan(
+    source: &str,
+    target: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    flags: TranslateFlags<'_>,
+) -> Result<()> {
+    let plan = plan_translation(source, target, ctx.config, ctx.segmenter, template, opts)?;
+    if flags.plan_json {
+        let report = translation_plan_provenance(
+            source,
+            target,
+            template,
+            opts,
+            ctx,
+            &plan,
+            flags.stream_output,
+        )?;
+        writeln!(io::stdout().lock(), "{report}")?;
+    } else {
+        print_translation_plan(&plan);
+    }
+    Ok(())
+}
+
 fn finalize_top_level_outcome(outcome: &TranslationOutcome, warn_only: bool) -> Result<()> {
     if !outcome.is_completeness_degraded() {
         return Ok(());
@@ -1243,7 +1317,7 @@ async fn run_translate_text(
     }
 
     let text = words.join(" ");
-    let segmenter = make_segmenter(config)?;
+    let segmenter = make_plan_segmenter(config, flags.plan_json)?;
     let history = HistoryDB::default();
     let effective_lang = if explicit_target {
         target_lang.to_owned()
@@ -1257,12 +1331,6 @@ async fn run_translate_text(
         )
     };
 
-    if flags.show_plan {
-        let plan = plan_translation(&text, &effective_lang, config, &segmenter, template, opts)?;
-        print_translation_plan(&plan);
-        return Ok(());
-    }
-
     let client = make_client_with_concurrency(config, flags.concurrency_override, flags.cache)?;
     let tctx = TranslationCtx {
         config,
@@ -1271,6 +1339,9 @@ async fn run_translate_text(
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
     };
+    if flags.show_plan {
+        return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);
+    }
     let warn_only = completeness_warn_only(config, flags.warn_only_completeness);
     if flags.stream_output {
         return translate_text_to_stdout_streaming(
@@ -1315,7 +1386,7 @@ async fn run_translate_stdin(
         return Ok(());
     }
     // Stdin content is always text; never interpret as a file path.
-    let segmenter = make_segmenter(config)?;
+    let segmenter = make_plan_segmenter(config, flags.plan_json)?;
     let history = HistoryDB::default();
     let effective_lang = if explicit_target {
         target_lang.to_owned()
@@ -1329,12 +1400,6 @@ async fn run_translate_stdin(
         )
     };
 
-    if flags.show_plan {
-        let plan = plan_translation(&text, &effective_lang, config, &segmenter, template, opts)?;
-        print_translation_plan(&plan);
-        return Ok(());
-    }
-
     let client = make_client_with_concurrency(config, flags.concurrency_override, flags.cache)?;
     let tctx = TranslationCtx {
         config,
@@ -1343,6 +1408,9 @@ async fn run_translate_stdin(
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
     };
+    if flags.show_plan {
+        return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);
+    }
     let warn_only = completeness_warn_only(config, flags.warn_only_completeness);
     if flags.stream_output {
         return translate_text_to_stdout_streaming(
@@ -1378,7 +1446,7 @@ async fn run_translate_path(
     config: &HotConfig,
 ) -> Result<()> {
     let text = std::fs::read_to_string(path)?;
-    let segmenter = make_segmenter(config)?;
+    let segmenter = make_plan_segmenter(config, flags.plan_json)?;
     let history = HistoryDB::default();
     let effective_lang = if explicit_target {
         target_lang.to_owned()
@@ -1392,12 +1460,6 @@ async fn run_translate_path(
         )
     };
 
-    if flags.show_plan {
-        let plan = plan_translation(&text, &effective_lang, config, &segmenter, template, opts)?;
-        print_translation_plan(&plan);
-        return Ok(());
-    }
-
     let client = make_client_with_concurrency(config, flags.concurrency_override, flags.cache)?;
     let tctx = TranslationCtx {
         config,
@@ -1406,6 +1468,9 @@ async fn run_translate_path(
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
     };
+    if flags.show_plan {
+        return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);
+    }
     let warn_only = completeness_warn_only(config, flags.warn_only_completeness);
     if flags.stream_output {
         return translate_text_to_stdout_streaming(
@@ -1781,7 +1846,7 @@ async fn run_estimate(
             template_type: template_name,
             profile_id: config.model_profile()?.id(),
             inference_fingerprint: fingerprint.hash(),
-            prompt_schema: PROMPT_SCHEMA_ID,
+            prompt_schema: config.prompt_schema(),
             config_version: config.config_version() as i64,
             counting_source: if segmenter.has_exact_tokenizer() {
                 "local"

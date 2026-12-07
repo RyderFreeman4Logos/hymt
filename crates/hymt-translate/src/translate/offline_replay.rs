@@ -1,6 +1,7 @@
 //! Retained output is replay authority only, never a runtime for new requests.
 use super::*;
 use hymt_core::runtime::BackendRuntimeInfo;
+use hymt_core::templates::GENERAL_PROMPT_SCHEMA_ID;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -62,14 +63,75 @@ pub(super) fn request_plan_digest(
         "coherent_paragraphs": plan.coherent_paragraphs,
     }))?);
     for (index, segment) in plan.segments.iter().enumerate() {
-        let prompt =
-            render_segment_prompt(segment, plan.prepared_prompt(index), target, template, opts)?;
+        let prompt = render_segment_prompt(
+            segment,
+            plan.prepared_prompt(index),
+            target,
+            template,
+            opts,
+            plan.token_budget.prompt_schema == GENERAL_PROMPT_SCHEMA_ID,
+        )?;
         bind(segment.as_bytes());
         bind(prompt.as_bytes());
         // Output buffering never changes the inference request.
         bind(&client.request_bytes(&prompt, true)?);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Versioned, content-free provenance of the current translation plan.
+pub fn translation_plan_provenance(
+    source: &str,
+    target: &str,
+    template: &TemplateType,
+    opts: &PromptOpts,
+    ctx: &TranslationCtx<'_>,
+    plan: &TranslationPlan,
+    streaming: bool,
+) -> Result<Value> {
+    let config = ctx.config;
+    let profile = config.model_profile()?;
+    let target = language_spec_for_profile(target, profile)?.canonical_code;
+    let options = template_options_hash(opts, effective_document_translation_policy(opts, config));
+    let inference = config.inference_fingerprint(template.as_str(), &options)?;
+    let configured = configured_digest(source, target, template, opts, ctx, streaming)?;
+    let requests = request_plan_digest(plan, target, template, opts, ctx.client)?;
+    let budget = &plan.token_budget;
+    Ok(json!({
+        "schema_version": 1,
+        "target": target,
+        "profile": {
+            "name": config.named_profile(),
+            "model_profile": profile.id(),
+            "backend": config.generation_backend()?.name(),
+            "model": config.model(),
+            "endpoint": config.named_profile().map(|_| config.endpoint_url()),
+        },
+        "inference_sha256": inference.hash(),
+        "prompt": {
+            "schema": budget.prompt_schema,
+            "template": template.as_str(),
+            "options_sha256": if options.is_empty() { digest(b"{}") } else { options },
+        },
+        "source_sha256": digest(source),
+        "request_plan_sha256": requests,
+        "plan_sha256": digest(serde_json::to_vec(&[configured, requests])?),
+        "segments": plan.segment_count(),
+        "budget": {
+            "counting": budget.counting_source.as_str(),
+            "tokenizer": budget.tokenizer_revision,
+            "chat_template": budget.chat_template_identity,
+            "context_tokens": budget.per_slot_context,
+            "input_tokens": budget.segment_input_tokens,
+            "completion_tokens": budget.output_reservation_tokens,
+            "reasoning_reserve_tokens": config.reasoning_reserve_tokens(),
+            "reasoning_effort": config.reasoning_effort(),
+        },
+        "runtime": config.backend_runtime_info().map(|runtime| json!({
+            "advertised_model": runtime.served_model,
+            "status": runtime.verification_status,
+        })),
+    }))
 }
 
 pub(super) fn population_proof(

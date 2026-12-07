@@ -322,7 +322,8 @@ pub(super) fn split_oversized_protected_blocks(
         }
     }
     doc_plan.sections = split_sections;
-    let Some(budget) = context_budget else {
+    let Some(budget) = context_budget.filter(|budget| !budget.config.is_general_translation())
+    else {
         return Ok(HashMap::new());
     };
     markdown_link_context::link_prompts(

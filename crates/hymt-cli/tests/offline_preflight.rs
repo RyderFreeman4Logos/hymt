@@ -22,6 +22,21 @@ struct Fixture {
 
 impl Fixture {
     async fn new(props: Value) -> Self {
+        Self::with_responder(move |request| {
+            let body = if request.starts_with("GET /props ") {
+                props.clone()
+            } else {
+                assert!(request.starts_with("POST /v1/chat/completions "));
+                json!({"choices":[{"finish_reason":"stop","message":{"content":REPLY}}]})
+            };
+            (200, "", body)
+        })
+        .await
+    }
+
+    async fn with_responder(
+        respond: impl Fn(&str) -> (u16, &'static str, Value) + Send + 'static,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "hymt-offline-preflight-{}-{}",
             std::process::id(),
@@ -63,18 +78,11 @@ impl Fixture {
                     assert!(count > 0 && request.len() + count <= 32768);
                     request.extend_from_slice(&buffer[..count]);
                 }
-                let body = if headers.starts_with("GET /props ") {
-                    props.clone()
-                } else {
-                    assert!(headers.starts_with("POST /v1/chat/completions "));
-                    json!({"choices":[{"finish_reason":"stop","message":{"content":REPLY}}]})
-                }
-                .to_string();
-                observed
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8(request).unwrap());
-                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let request = String::from_utf8(request).unwrap();
+                let (status, extra_headers, body) = respond(&request);
+                let body = body.to_string();
+                observed.lock().unwrap().push(request);
+                let response = format!("HTTP/1.1 {status} Fixture\r\n{extra_headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
@@ -95,12 +103,47 @@ impl Fixture {
              [cache]\nenabled = true\n", self.endpoint)).unwrap();
     }
 
+    fn configure_named(&self, model: &str, output: u32) {
+        std::fs::write(
+            self.root.join(".config/hymt/config.toml"),
+            format!(
+                r#"
+[endpoint]
+api_key = "synthetic-base-token"
+
+[cache]
+enabled = true
+
+[profiles.local.endpoint]
+url = "{}"
+backend = "openai_compatible"
+model = "{model}"
+
+[profiles.local.backend]
+per_request_context = 12000
+
+[profiles.local.translation]
+max_output_tokens = {output}
+max_retries = 0
+timeout = 2
+strict_backend_preflight = true
+
+[profiles.local.completeness]
+max_retries = 1
+"#,
+                self.endpoint
+            ),
+        )
+        .unwrap();
+    }
+
     async fn run(&self, label: &str, args: &[&str]) -> (bool, String, String) {
         let stdout = self.root.join(format!("{label}.stdout"));
         let stderr = self.root.join(format!("{label}.stderr"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_hymt"))
             .args(args)
             .env("HOME", &self.root)
+            .env("OPENAI_API_KEY", "synthetic-openai-token")
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(std::fs::File::create_new(&stdout).unwrap())
@@ -397,4 +440,151 @@ async fn timeout_retains_child_identity_outputs_and_reap_result() {
     assert_eq!(std::fs::read_to_string(stdout).unwrap(), "synthetic stdout");
     assert_eq!(std::fs::read_to_string(stderr).unwrap(), "synthetic stderr");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn named_local_profile_isolates_requests_and_rejects_incomplete_responses() {
+    let mut fixture = Fixture::with_responder(|request| {
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        if request.starts_with("GET /v1/models ") {
+            return (
+                200,
+                "",
+                json!({"data":[{"id":"unselected"},{"id":"local-a"},{"id":"local-b"}]}),
+            );
+        }
+        assert!(request.starts_with("POST /v1/chat/completions "));
+        let wire: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(wire["messages"][0]["role"], "system");
+        assert_eq!(wire["messages"][1]["role"], "user");
+        for name in [
+            "stream",
+            "temperature",
+            "top_p",
+            "top_k",
+            "reasoning_effort",
+            "max_completion_tokens",
+            "tools",
+        ] {
+            assert!(wire.get(name).is_none(), "{wire}");
+        }
+        let prompt: Value =
+            serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let source = prompt["source_text"].as_str().unwrap();
+        let (reason, message) = match source {
+            "Truncate." => (json!("length"), json!({"content":"PRIVATE PARTIAL"})),
+            "No status." => (Value::Null, json!({"content":"PRIVATE PARTIAL"})),
+            "Refuse." => (
+                json!("stop"),
+                json!({"refusal":"PRIVATE REFUSAL","content":null}),
+            ),
+            "Tool call." => (
+                json!("stop"),
+                json!({"tool_calls":[{"type":"function"}],"content":"PRIVATE PARTIAL"}),
+            ),
+            "Other model." => return (
+                200, "", json!({"model":"unselected","choices":[{"finish_reason":"stop","message":{"content":REPLY}}]})
+            ),
+            "Invalid option." => {
+                return (
+                    400,
+                    "",
+                    json!({"error":{"message":"PRIVATE ERROR","code":"unsupported_parameter"}}),
+                )
+            }
+            "Redirect." => return (307, "location: /v1/chat/completions\r\n", json!({})),
+            _ => {
+                assert_eq!(source, SOURCE);
+                assert_eq!(prompt["neighboring_context"], "READ ONLY");
+                assert_eq!(prompt["glossary"], json!([["cache", "缓存"]]));
+                (json!("stop"), json!({"content": REPLY}))
+            }
+        };
+        (
+            200,
+            "",
+            json!({"model":wire["model"],"choices":[{"finish_reason":reason,"message":message}]}),
+        )
+    })
+    .await;
+    let args = [
+        "--profile",
+        "local",
+        "-l",
+        "zh",
+        "--context",
+        "READ ONLY",
+        "--term",
+        "cache=缓存",
+        SOURCE,
+    ];
+    fixture.configure_named("local-a", 5000);
+    for label in ["initial", "replay"] {
+        let (success, output, stderr) = fixture.run(label, &args).await;
+        assert!(success, "{stderr}");
+        assert_eq!(output.trim(), REPLY);
+    }
+    let posts = || {
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.starts_with("POST"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fixture.requests.lock().unwrap().len(),
+        2,
+        "replay occurs before preflight"
+    );
+    assert_eq!(posts().len(), 1);
+    for (label, model, output) in [
+        ("output-cap", "local-a", 6000),
+        ("model-change", "local-b", 6000),
+    ] {
+        fixture.configure_named(model, output);
+        let (success, _, stderr) = fixture.run(label, &args).await;
+        assert!(success, "{stderr}");
+        let post = posts().last().unwrap().clone();
+        let wire: Value = serde_json::from_str(post.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(wire["max_tokens"], output);
+        assert_eq!(wire["model"], model);
+    }
+    assert_eq!(posts().len(), 3);
+
+    for (label, source, error, requests) in [
+        ("length", "Truncate.", "finish_reason_length", 2),
+        ("incomplete", "No status.", "missing_terminal", 2),
+        ("refused", "Refuse.", "refused", 1),
+        ("tool-call", "Tool call.", "tool calls are unsupported", 1),
+        (
+            "other-model",
+            "Other model.",
+            "differs from the selected model",
+            1,
+        ),
+        ("bad-option", "Invalid option.", "HTTP 400", 1),
+        ("redirected", "Redirect.", "HTTP 307", 1),
+        ("length-again", "Truncate.", "finish_reason_length", 2),
+    ] {
+        let before = posts().len();
+        let (success, output, stderr) = fixture
+            .run(label, &["--profile", "local", "-l", "zh", source])
+            .await;
+        assert!(!success, "{output:?} {stderr}");
+        assert!(output.is_empty(), "{output}");
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("PRIVATE"), "{stderr}");
+        let observed = posts();
+        assert_eq!(observed.len() - before, requests, "{label}");
+        if requests == 2 {
+            assert!(observed
+                .last()
+                .unwrap()
+                .contains("previous_attempt_incomplete"));
+        }
+    }
+    fixture.stop().await;
 }

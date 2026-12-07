@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod general;
 mod retry;
 use retry::RetryBudget;
 
@@ -59,6 +60,18 @@ pub enum ClientError {
 
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
+
+    #[error("general translation provider returned HTTP {status}")]
+    GeneralHttp { status: u16 },
+
+    #[error("general translation provider refused or filtered the translation")]
+    Refused,
+
+    #[error("invalid general translation response: {0}")]
+    GeneralProtocol(&'static str),
+
+    #[error("the official OpenAI profile requires a valid OPENAI_API_KEY")]
+    OpenAiCredential,
 
     #[error("request error: {0}")]
     Request(#[from] reqwest::Error),
@@ -159,6 +172,7 @@ enum ChatPayload {
     LlamaCpp(LlamaCppPayload),
     Vllm(VllmPayload),
     OpenAiCompatible(OpenAiCompatiblePayload),
+    OpenAi(general::OpenAiPayload),
 }
 
 impl Serialize for ChatPayload {
@@ -170,6 +184,7 @@ impl Serialize for ChatPayload {
             Self::LlamaCpp(payload) => payload.serialize(serializer),
             Self::Vllm(payload) => payload.serialize(serializer),
             Self::OpenAiCompatible(payload) => payload.serialize(serializer),
+            Self::OpenAi(payload) => payload.serialize(serializer),
         }
     }
 }
@@ -197,6 +212,9 @@ impl ChatPayload {
             GenerationBackend::Vllm => Self::Vllm(VllmPayload::new(core, settings)),
             GenerationBackend::OpenAiCompatible => {
                 Self::OpenAiCompatible(OpenAiCompatiblePayload::new(core, settings))
+            }
+            GenerationBackend::OpenAi => {
+                unreachable!("the official adapter requires a reasoning effort")
             }
         }
     }
@@ -425,7 +443,13 @@ impl TranslationClient {
         } else {
             Duration::from_secs(300)
         };
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let mut builder = reqwest::Client::builder().timeout(timeout);
+        if config.named_profile().is_some() {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
             cache_bypass: false,
             app_cache_refresh: false,
@@ -561,8 +585,13 @@ impl TranslationClient {
         } else {
             0
         };
+        let headers = if self.inner.config.is_general_translation() {
+            self.general_headers()?
+        } else {
+            self.build_headers()
+        };
         let runtime = self
-            .fetch_backend_runtime(key.backend, observed_at, max_retries)
+            .fetch_backend_runtime(key.backend, observed_at, max_retries, headers)
             .await;
         if !self
             .inner
@@ -607,17 +636,17 @@ impl TranslationClient {
         backend: GenerationBackend,
         observed_at_unix_secs: u64,
         max_retries: u32,
+        headers: reqwest::header::HeaderMap,
     ) -> BackendRuntimeInfo {
         let url = match backend {
             GenerationBackend::LlamaCpp => {
                 Self::llama_cpp_props_url(&self.inner.config.endpoint_url())
             }
-            GenerationBackend::Vllm | GenerationBackend::OpenAiCompatible => {
-                Self::models_url(&self.inner.config.endpoint_url())
-            }
+            GenerationBackend::Vllm
+            | GenerationBackend::OpenAiCompatible
+            | GenerationBackend::OpenAi => Self::models_url(&self.inner.config.endpoint_url()),
         };
 
-        let headers = self.build_headers();
         let mut budget = RetryBudget::new(max_retries);
         let result = retry::json::<serde_json::Value>(
             || {
@@ -646,12 +675,23 @@ impl TranslationClient {
                     GenerationBackend::LlamaCpp => {
                         BackendRuntimeInfo::from_llama_cpp_props(&body, observed_at_unix_secs)
                     }
-                    GenerationBackend::Vllm | GenerationBackend::OpenAiCompatible => {
-                        BackendRuntimeInfo::from_openai_models(
-                            backend,
-                            &body,
-                            observed_at_unix_secs,
-                        )
+                    GenerationBackend::Vllm
+                    | GenerationBackend::OpenAiCompatible
+                    | GenerationBackend::OpenAi => {
+                        if self.inner.config.is_general_translation() {
+                            BackendRuntimeInfo::from_openai_models_for(
+                                backend,
+                                &body,
+                                observed_at_unix_secs,
+                                &self.inner.config.model(),
+                            )
+                        } else {
+                            BackendRuntimeInfo::from_openai_models(
+                                backend,
+                                &body,
+                                observed_at_unix_secs,
+                            )
+                        }
                     }
                 };
                 match parsed {
@@ -850,7 +890,7 @@ impl TranslationClient {
             let expected_wire_key = match configured.backend {
                 GenerationBackend::LlamaCpp => Some("repeat_penalty"),
                 GenerationBackend::Vllm => Some("repetition_penalty"),
-                GenerationBackend::OpenAiCompatible => None,
+                GenerationBackend::OpenAiCompatible | GenerationBackend::OpenAi => None,
             };
             if let Some(expected_wire_key) = expected_wire_key {
                 if discovered_wire_key != expected_wire_key {
@@ -860,7 +900,8 @@ impl TranslationClient {
                 }
             }
         }
-        if configured.sampler_overrides.uses_any_server_defaults()
+        if !self.inner.config.is_general_translation()
+            && configured.sampler_overrides.uses_any_server_defaults()
             && !runtime.sampler_defaults.is_complete()
         {
             // Informational: incomplete /props sampler metadata only means hymt
@@ -937,10 +978,15 @@ impl TranslationClient {
     /// output and termination signal for completeness handling.
     pub async fn translate(&self, prompt: &str) -> Result<String, ClientError> {
         let completion = self.translate_with_completion(prompt).await?;
-        if completion.termination == CompletionTermination::Length {
-            return Err(ClientError::Truncated);
+        match completion.termination {
+            CompletionTermination::Length => Err(ClientError::Truncated),
+            CompletionTermination::MissingTerminal
+                if self.inner.config.is_general_translation() =>
+            {
+                Err(ClientError::GeneralProtocol("missing finish reason"))
+            }
+            _ => Ok(completion.text),
         }
-        Ok(completion.text)
     }
 
     /// Buffer the same recoverable SSE request used by incremental clients.
@@ -951,6 +997,9 @@ impl TranslationClient {
     ) -> Result<TranslationCompletion, ClientError> {
         use tokio_stream::StreamExt as _;
 
+        if self.inner.config.is_general_translation() {
+            return self.general_completion(prompt).await;
+        }
         let mut stream = self.translate_stream_with_recovery(prompt).await?;
         let mut completion = TranslationCompletion {
             text: String::new(),
@@ -984,6 +1033,13 @@ impl TranslationClient {
         &self,
         prompt: &str,
     ) -> Result<impl Stream<Item = Result<String, ClientError>>, ClientError> {
+        if self.inner.config.is_general_translation() {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(self.translate(prompt).await)
+                .await
+                .map_err(|_| ClientError::SemaphoreClosed)?;
+            return Ok(ReceiverStream::new(rx));
+        }
         let _ = self.inner.config.maybe_reload();
 
         let permit = Arc::clone(&self.inner.semaphore)
@@ -1056,6 +1112,20 @@ impl TranslationClient {
         prompt: &str,
         recover_body: bool,
     ) -> Result<ReceiverStream<Result<TranslationStreamEvent, ClientError>>, ClientError> {
+        if self.inner.config.is_general_translation() {
+            let completion = self.general_completion(prompt).await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(3);
+            for event in [
+                TranslationStreamEvent::ColdGeneration(completion.cold_generation),
+                TranslationStreamEvent::Token(completion.text),
+                TranslationStreamEvent::Finished(completion.termination),
+            ] {
+                tx.send(Ok(event))
+                    .await
+                    .map_err(|_| ClientError::SemaphoreClosed)?;
+            }
+            return Ok(ReceiverStream::new(rx));
+        }
         let _ = self.inner.config.maybe_reload();
         let permit = Arc::clone(&self.inner.semaphore)
             .acquire_owned()
@@ -1117,6 +1187,15 @@ impl TranslationClient {
     fn build_payload(&self, prompt: &str, stream: bool) -> Result<ChatPayload, ClientError> {
         let cfg = &self.inner.config;
         let backend = cfg.generation_backend()?;
+        if let Some(effort) = cfg.reasoning_effort() {
+            return Ok(ChatPayload::OpenAi(general::OpenAiPayload::new(
+                prompt,
+                cfg.model(),
+                cfg.resolved_max_output_tokens(),
+                effort,
+            )));
+        }
+        let general = cfg.is_general_translation();
         let false_eos_token_id = cfg
             .backend_runtime_info()
             .filter(|runtime| runtime.backend == backend)
@@ -1129,10 +1208,18 @@ impl TranslationClient {
             prompt,
             cfg.resolved_max_output_tokens(),
             cfg.model(),
-            stream,
+            stream && !general,
             &cfg.generation_settings()?,
             backend,
         );
+        if general {
+            if let ChatPayload::OpenAiCompatible(payload) = &mut payload {
+                payload
+                    .core
+                    .messages
+                    .insert(0, general::instruction("system"));
+            }
+        }
         payload.suppress_false_eos_token(false_eos_token_id);
         Ok(payload)
     }
@@ -1149,7 +1236,9 @@ impl TranslationClient {
                 map.insert(reqwest::header::AUTHORIZATION, val);
             }
         }
-        if self.cache_bypass {
+        if self.cache_bypass
+            && self.inner.config.generation_backend().ok() != Some(GenerationBackend::OpenAi)
+        {
             for name in ["x-hymt-cache-bypass", "x-bf-eh-x-hymt-cache-bypass"] {
                 map.insert(name, reqwest::header::HeaderValue::from_static("1"));
             }
