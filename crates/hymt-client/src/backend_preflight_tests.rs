@@ -60,6 +60,41 @@ max_retries = 0
 }
 
 #[tokio::test]
+async fn ordinary_compatible_preflight_matches_the_configured_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (config, _) = profile_rebind_fixture(
+        &dir.path().join("config.toml"),
+        listener.local_addr().unwrap(),
+    );
+    let client = TranslationClient::new(config).unwrap();
+    let server = tokio::spawn(async move {
+        for body in [
+            r#"{"data":[{"id":"other"},{"id":"default-model","version":2}]}"#,
+            r#"{"data":[{"id":"other"}]}"#,
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_http_request(&mut socket)
+                .await
+                .starts_with("GET /v1/models "));
+            respond_json(&mut socket, body).await;
+        }
+    });
+    let report = client.inspect_backend().await.unwrap();
+    assert_eq!(
+        report.runtime.served_model.as_deref(),
+        Some("default-model")
+    );
+    assert!(report.runtime.is_verified());
+    assert_eq!(report.runtime.model_metadata.unwrap()["version"], 2);
+    assert!(report.warnings.is_empty());
+    let absent = client.inspect_backend().await.unwrap();
+    assert!(!absent.runtime.is_verified());
+    assert!(absent.runtime.served_model.is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn rebinding_named_profile_disables_ordinary_redirect_policy() {
     let fixture = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
