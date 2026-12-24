@@ -118,6 +118,10 @@ readme_consumer_group_has_live() {
 # no live members; all TERM/KILL operations are already finished by then.
 readme_consumer_is_settled() {
   local state
+  # A live, identity-checked leader already proves the group is not settled.
+  if readme_consumer_leader_state && [ "${readme_consumer_leader_status}" != Z ]; then
+    return 1
+  fi
   if readme_consumer_group_has_live 0; then
     return 1
   else
