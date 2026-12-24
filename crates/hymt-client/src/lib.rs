@@ -389,6 +389,7 @@ const BACKEND_PREFLIGHT_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeCacheKey {
     endpoint_url: String,
+    model: String,
     backend: GenerationBackend,
     profile: String,
     config_generation: u64,
@@ -660,6 +661,7 @@ impl TranslationClient {
     fn runtime_cache_key(&self) -> Result<RuntimeCacheKey, ClientError> {
         Ok(RuntimeCacheKey {
             endpoint_url: self.inner.config.endpoint_url(),
+            model: self.inner.config.model(),
             backend: self.inner.config.generation_backend()?,
             profile: self.inner.config.model_profile()?.id().to_owned(),
             config_generation: self.inner.config.generation(),
@@ -703,7 +705,7 @@ impl TranslationClient {
         )
         .await;
         match result {
-            Ok((body, headers, _)) => {
+            Ok((mut body, headers, _)) => {
                 let historical = match historical_observation(&headers, observed_at_unix_secs) {
                     Ok(value) => value,
                     Err(message) => {
@@ -729,6 +731,16 @@ impl TranslationClient {
                                 &self.inner.config.model(),
                             )
                         } else {
+                            // Keep the configured gateway row and its cache identity together.
+                            let model = self.inner.config.model();
+                            if backend == GenerationBackend::OpenAiCompatible && !model.is_empty() {
+                                if let Some(rows) = body
+                                    .get_mut("data")
+                                    .and_then(serde_json::Value::as_array_mut)
+                                {
+                                    rows.retain(|row| row.get("id").is_some_and(|id| id == &model));
+                                }
+                            }
                             BackendRuntimeInfo::from_openai_models(
                                 backend,
                                 &body,
