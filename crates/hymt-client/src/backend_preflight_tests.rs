@@ -71,6 +71,7 @@ async fn ordinary_compatible_preflight_matches_the_configured_model() {
     let server = tokio::spawn(async move {
         for body in [
             r#"{"data":[{"id":"other"},{"id":"default-model","version":2}]}"#,
+            r#"{"data":[{"id":"default-model"}]}"#,
             r#"{"data":[{"id":"other"}]}"#,
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -88,6 +89,29 @@ async fn ordinary_compatible_preflight_matches_the_configured_model() {
     assert!(report.runtime.is_verified());
     assert_eq!(report.runtime.model_metadata.unwrap()["version"], 2);
     assert!(report.warnings.is_empty());
+    let second = dir.path().join("second.toml");
+    let url = client.inner.config.endpoint_url();
+    std::fs::write(
+        &second,
+        format!(
+            r#"[endpoint]
+url = "{url}"
+model = "missing"
+backend = "openai_compatible"
+[translation]
+strict_backend_preflight = true
+max_retries = 0
+"#
+        ),
+    )
+    .unwrap();
+    let rebound = client
+        .with_config(HotConfig::from_path(&second).unwrap())
+        .unwrap();
+    assert!(matches!(
+        rebound.preflight_backend().await,
+        Err(ClientError::BackendPreflight(_))
+    ));
     let absent = client.inspect_backend().await.unwrap();
     assert!(!absent.runtime.is_verified());
     assert!(absent.runtime.served_model.is_none());

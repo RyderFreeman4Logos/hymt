@@ -389,6 +389,7 @@ const BACKEND_PREFLIGHT_TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeCacheKey {
     endpoint_url: String,
+    model: String,
     backend: GenerationBackend,
     profile: String,
     config_generation: u64,
@@ -660,6 +661,7 @@ impl TranslationClient {
     fn runtime_cache_key(&self) -> Result<RuntimeCacheKey, ClientError> {
         Ok(RuntimeCacheKey {
             endpoint_url: self.inner.config.endpoint_url(),
+            model: self.inner.config.model(),
             backend: self.inner.config.generation_backend()?,
             profile: self.inner.config.model_profile()?.id().to_owned(),
             config_generation: self.inner.config.generation(),
