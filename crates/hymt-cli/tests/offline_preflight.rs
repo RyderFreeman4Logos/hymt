@@ -147,6 +147,10 @@ max_retries = 1
     }
 
     async fn run(&self, label: &str, args: &[&str]) -> (bool, String, String) {
+        self.run_input(label, args, Stdio::null()).await
+    }
+
+    async fn run_input(&self, label: &str, args: &[&str], input: Stdio) -> (bool, String, String) {
         let stdout = self.root.join(format!("{label}.stdout"));
         let stderr = self.root.join(format!("{label}.stderr"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_hymt"))
@@ -154,7 +158,7 @@ max_retries = 1
             .env("HOME", &self.root)
             .env("OPENAI_API_KEY", "synthetic-openai-token")
             .current_dir(&self.root)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(std::fs::File::create_new(&stdout).unwrap())
             .stderr(std::fs::File::create_new(&stderr).unwrap())
             .kill_on_drop(true)
@@ -346,6 +350,45 @@ async fn deferred_non_strict_preflight_delivers_warnings_once() {
             assert_eq!(fixture.requests.lock().unwrap().len(), 2);
         }
     }
+}
+
+#[tokio::test]
+async fn reverse_memory_recovers_exact_file_and_piped_stdout_without_preflight() {
+    let mut fixture = Fixture::new(props("test-model", 128)).await;
+    fixture.configure(true, 128);
+    let path = fixture.root.join(".config/hymt/config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("enabled = true", "enabled = false\nreverse = true");
+    std::fs::write(&path, &config).unwrap();
+    let (success, stdout, stderr) = fixture.run("stream", &["source/input.txt"]).await;
+    assert!(success, "{stderr}");
+    assert_eq!(stdout, format!("{REPLY}\n"));
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+
+    std::fs::write(path, config.replace("test-model", "different-model")).unwrap();
+    let input = std::fs::File::open(fixture.root.join("stream.stdout")).unwrap();
+    let (success, stdout, stderr) = fixture
+        .run_input("pipe", &["-o", "original.txt"], input.into())
+        .await;
+    assert!(success, "{stderr}");
+    assert!(stdout.is_empty());
+    assert_eq!(
+        std::fs::read(fixture.root.join("original.txt")).unwrap(),
+        SOURCE.as_bytes()
+    );
+
+    let (success, stdout, stderr) = fixture.run("file", &["stream.stdout"]).await;
+    assert!(success, "{stderr}");
+    assert_eq!(stdout, format!("{SOURCE}\n"));
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+
+    let (success, stdout, _) = fixture
+        .run("bypassed", &["--no-cache", "stream.stdout"])
+        .await;
+    fixture.stop().await;
+    assert!(!success && stdout.is_empty());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

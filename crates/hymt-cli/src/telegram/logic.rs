@@ -146,7 +146,7 @@ pub fn evaluate_text_message(
             }
             let target = cn_en_target_lang(text, primary_lang, secondary_lang);
             BotAction::Translate {
-                text: text.to_owned(),
+                text: msg.text.clone(),
                 target_lang: target,
             }
         }
@@ -158,6 +158,9 @@ pub fn help_text() -> &'static str {
     "hymt Telegram bot\n\
      • Private: send the claim password from config to become an owner.\n\
      • Owners (and authorized groups) get automatic Chinese↔English translation.\n\
+     • /nocache skips cache reads and writes for one translation.\n\
+     • /refreshcache requests a fresh translation and replaces eligible cache entries.\n\
+     • Put the command before text, in a document caption, or in a reply to your own text or document.\n\
      • /start or /help show this message.\n\
      Unauthorized chats are denied."
 }
@@ -321,7 +324,7 @@ mod tests {
         let msg = IncomingTextMessage {
             chat_id: 1,
             chat_kind: ChatKind::Private,
-            text: "Hello from an owner chat".into(),
+            text: "  Hello from an owner chat\r\n".into(),
         };
         let action = evaluate_text_message(
             &msg,
@@ -334,7 +337,7 @@ mod tests {
         );
         match action {
             BotAction::Translate { text, target_lang } => {
-                assert_eq!(text, "Hello from an owner chat");
+                assert_eq!(text, msg.text);
                 assert_eq!(target_lang, "zh");
             }
             other => panic!("expected Translate, got {other:?}"),

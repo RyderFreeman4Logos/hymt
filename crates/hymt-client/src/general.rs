@@ -83,6 +83,7 @@ impl TranslationClient {
         let url = client.chat_url();
         let mut budget = RetryBudget::new(client.inner.config.network_max_retries());
         let (response, _, cold_generation) = retry::json(
+            client.requires_generation(),
             || client.completion_attempt(&url, &payload, &headers),
             &mut budget,
         )

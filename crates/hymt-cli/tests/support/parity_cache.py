@@ -69,6 +69,10 @@ class Upstream(BaseHTTPRequestHandler):
             return
         if "LONGOWNER" in prompt:
             text = "L" * 4100
+        elif "MEMORYOWNER" in prompt:
+            text = "翻译测试保留了原始段落及其格式。"
+        elif "翻译测试保留了原始段落及其格式。" in prompt:
+            text = "A fresh translation."
         elif "FIRSTOWNER" in prompt:
             text = "FIRSTRESULT"
         elif "SECONDOWNER" in prompt:

@@ -65,6 +65,9 @@ pub enum ClientError {
     #[error("general translation provider returned HTTP {status}")]
     GeneralHttp { status: u16 },
 
+    #[error("inference service returned a cache hit despite a fresh generation request")]
+    UnexpectedCacheHit,
+
     #[error("general translation provider refused or filtered the translation")]
     Refused,
 
@@ -420,6 +423,7 @@ struct Inner {
 pub struct TranslationClient {
     inner: Arc<Inner>,
     cache_bypass: bool,
+    cache_refresh: bool,
     app_cache_refresh: bool,
     deferred_preflight: bool,
     pinned_named_runtime: bool,
@@ -446,6 +450,7 @@ impl TranslationClient {
         let http = Self::http_client(&config)?;
         Ok(Self {
             cache_bypass: false,
+            cache_refresh: false,
             app_cache_refresh: false,
             deferred_preflight: false,
             pinned_named_runtime: false,
@@ -488,12 +493,25 @@ impl TranslationClient {
     /// This request policy is independent of application-cache configuration.
     pub fn with_cache_bypass(&self, bypass: bool) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
             cache_bypass: self.cache_bypass || bypass,
-            app_cache_refresh: self.app_cache_refresh,
-            deferred_preflight: self.deferred_preflight,
-            pinned_named_runtime: self.pinned_named_runtime,
+            ..self.clone()
         }
+    }
+
+    /// Whether inference cache reads and writes are disabled for this request.
+    pub fn cache_bypass(&self) -> bool {
+        self.cache_bypass
+    }
+
+    /// Refresh both application and inference caches. Bypass wins on retry.
+    pub fn with_cache_refresh(mut self, refresh: bool) -> Self {
+        self.cache_refresh = refresh;
+        self
+    }
+
+    /// Whether the invocation requested a fresh generation.
+    pub fn cache_refresh(&self) -> bool {
+        self.cache_refresh
     }
 
     /// Skip application-cache reads for this invocation while retaining writes.
@@ -504,7 +522,7 @@ impl TranslationClient {
     }
 
     pub fn app_cache_refresh(&self) -> bool {
-        self.app_cache_refresh
+        self.app_cache_refresh || self.cache_refresh
     }
 
     /// Defer CLI live preflight until the local complete-output replay misses.
@@ -537,6 +555,7 @@ impl TranslationClient {
         };
         Ok(Self {
             cache_bypass: self.cache_bypass,
+            cache_refresh: self.cache_refresh,
             app_cache_refresh: self.app_cache_refresh,
             deferred_preflight: self.deferred_preflight,
             pinned_named_runtime: false,
@@ -693,6 +712,7 @@ impl TranslationClient {
 
         let mut budget = RetryBudget::new(max_retries);
         let result = retry::json::<serde_json::Value, _>(
+            self.requires_generation(),
             || {
                 std::future::ready(Ok(self
                     .inner
@@ -815,6 +835,7 @@ impl TranslationClient {
         let payload = serde_json::json!({"content": eos_token});
         let mut budget = RetryBudget::new(max_retries);
         let (response, _, _) = retry::json::<LlamaCppTokenizeResponse, _>(
+            self.requires_generation(),
             || {
                 std::future::ready(Ok(self
                     .inner
@@ -1304,6 +1325,10 @@ impl TranslationClient {
         Ok(payload)
     }
 
+    fn requires_generation(&self) -> bool {
+        self.cache_bypass || self.cache_refresh
+    }
+
     fn build_headers(&self) -> reqwest::header::HeaderMap {
         let mut map = reqwest::header::HeaderMap::new();
         map.insert(
@@ -1316,10 +1341,15 @@ impl TranslationClient {
                 map.insert(reqwest::header::AUTHORIZATION, val);
             }
         }
-        if self.cache_bypass
+        if self.requires_generation()
             && self.inner.config.generation_backend().ok() != Some(GenerationBackend::OpenAi)
         {
-            for name in ["x-hymt-cache-bypass", "x-bf-eh-x-hymt-cache-bypass"] {
+            let names = if self.cache_bypass {
+                ["x-hymt-cache-bypass", "x-bf-eh-x-hymt-cache-bypass"]
+            } else {
+                ["x-hymt-cache-refresh", "x-bf-eh-x-hymt-cache-refresh"]
+            };
+            for name in names {
                 map.insert(name, reqwest::header::HeaderValue::from_static("1"));
             }
         }
@@ -1353,8 +1383,12 @@ impl TranslationClient {
         headers: &reqwest::header::HeaderMap,
         budget: &mut RetryBudget,
     ) -> Result<(reqwest::Response, bool), ClientError> {
-        let response =
-            retry::connect(|| self.completion_attempt(url, payload, headers), budget).await?;
+        let response = retry::connect(
+            self.requires_generation(),
+            || self.completion_attempt(url, payload, headers),
+            budget,
+        )
+        .await?;
         if self.inner.config.named_profile().is_some() && !response.status().is_success() {
             return Err(http_error(response.status().as_u16(), &[]));
         }

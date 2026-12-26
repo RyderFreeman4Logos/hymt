@@ -178,6 +178,46 @@ fn streaming_and_non_streaming_use_the_same_llama_sampling_policy() {
 }
 
 #[test]
+fn inference_cache_refresh_keeps_identity_and_respects_bypass() {
+    use super::contract_test_support::config_fixture;
+    use super::TranslationClient;
+
+    let fixture = config_fixture("http://127.0.0.1:1/v1", "llama_cpp", None, "", false);
+    let original = TranslationClient::new(fixture.config.clone()).unwrap();
+    let app = original
+        .clone()
+        .with_app_cache_refresh(true)
+        .with_cache_refresh(false);
+    let refresh = original
+        .clone()
+        .with_cache_refresh(true)
+        .with_app_cache_refresh(false)
+        .with_config(fixture.config)
+        .unwrap()
+        .with_cache_bypass(false);
+    let retry = refresh.with_cache_bypass(true);
+    assert!(app.app_cache_refresh() && !app.cache_refresh());
+    assert!(refresh.app_cache_refresh() && refresh.cache_refresh());
+    assert!(!refresh.cache_bypass() && retry.cache_bypass());
+    for name in ["x-hymt-cache-refresh", "x-bf-eh-x-hymt-cache-refresh"] {
+        assert!(!original.build_headers().contains_key(name));
+        assert!(!app.build_headers().contains_key(name));
+        assert_eq!(refresh.build_headers()[name], "1");
+        assert!(!retry.build_headers().contains_key(name));
+    }
+    for name in ["x-hymt-cache-bypass", "x-bf-eh-x-hymt-cache-bypass"] {
+        assert!(!refresh.build_headers().contains_key(name));
+        assert_eq!(retry.build_headers()[name], "1");
+    }
+    for stream in [false, true] {
+        assert_eq!(
+            original.request_bytes("same prompt", stream).unwrap(),
+            serde_json::to_vec(&refresh.build_payload("same prompt", stream).unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
 fn inference_cache_bypass_preserves_identity_and_shared_io() {
     use super::contract_test_support::config_fixture;
     use super::TranslationClient;

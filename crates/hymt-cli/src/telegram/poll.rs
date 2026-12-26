@@ -50,8 +50,73 @@ pub(crate) struct Update {
 #[derive(Debug, Deserialize)]
 struct Message {
     chat: Chat,
+    from: Option<Sender>,
+    sender_chat: Option<Sender>,
     text: Option<String>,
     document: Option<Document>,
+    caption: Option<String>,
+    reply_to_message: Option<Box<Message>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Sender {
+    id: i64,
+    #[serde(default)]
+    is_bot: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CacheCommand {
+    Bypass,
+    Refresh,
+}
+
+impl Message {
+    fn sender_id(&self) -> Option<i64> {
+        let sender = self.from.as_ref()?;
+        (sender.id > 0 && !sender.is_bot && self.sender_chat.is_none()).then_some(sender.id)
+    }
+
+    fn memory_scope(&self, bot_id: Option<i64>) -> String {
+        match (bot_id, self.sender_id()) {
+            (Some(bot), Some(sender)) => format!("telegram:{bot}:{}:{sender}", self.chat.id),
+            _ => String::new(),
+        }
+    }
+
+    /// A reply can supply input, never another user's identity or cache policy.
+    fn take_cache_command(&mut self) -> Option<CacheCommand> {
+        let input = self
+            .text
+            .as_deref()
+            .or(self.caption.as_deref())?
+            .trim_start();
+        let (command, body) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let name = command.split('@').next()?;
+        let mode = if name.eq_ignore_ascii_case("/nocache") {
+            CacheCommand::Bypass
+        } else if name.eq_ignore_ascii_case("/refreshcache") {
+            CacheCommand::Refresh
+        } else {
+            return None;
+        };
+        if self.text.is_some() {
+            if !body.trim().is_empty() {
+                self.text = Some(body.to_owned());
+            } else {
+                self.text = None;
+                if let Some(reply) = self.reply_to_message.take().filter(|reply| {
+                    self.chat.id == reply.chat.id
+                        && self.sender_id().is_some()
+                        && self.sender_id() == reply.sender_id()
+                }) {
+                    self.text = reply.text;
+                    self.document = reply.document;
+                }
+            }
+        }
+        Some(mode)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,14 +312,14 @@ async fn publish_stream_batch<A: TelegramMessageApi>(
     edit_rate_limiter: &mut EditRateLimiter,
     mode: StreamPublishMode,
 ) {
-    let rendered_text = telegram_message_text(text);
-    if rendered_text.is_empty() {
+    // The handler uploads overlong translations once the full text is available.
+    if text.is_empty() || exceeds_inline_limit(text) {
         return;
     }
 
     let Some((message_id, rendered_prefix)) = sent_message.as_ref() else {
-        match api.send_message(chat_id, &rendered_text).await {
-            Ok(message_id) => *sent_message = Some((message_id, rendered_text)),
+        match api.send_message(chat_id, text).await {
+            Ok(message_id) => *sent_message = Some((message_id, text.to_owned())),
             Err(error) => eprintln!(
                 "hymt telegram: sendMessage failed while streaming; will retry on the next batch: {error:#}"
             ),
@@ -262,7 +327,7 @@ async fn publish_stream_batch<A: TelegramMessageApi>(
         return;
     };
 
-    if rendered_prefix == &rendered_text {
+    if rendered_prefix == text {
         return;
     }
     if matches!(mode, StreamPublishMode::AtCadence)
@@ -271,11 +336,11 @@ async fn publish_stream_batch<A: TelegramMessageApi>(
         return;
     }
     let message_id = *message_id;
-    match api.edit_message(chat_id, message_id, &rendered_text).await {
+    match api.edit_message(chat_id, message_id, text).await {
         Ok(()) => {
             edit_rate_limiter.record_edit(Instant::now());
             if let Some((_, rendered_prefix)) = sent_message.as_mut() {
-                *rendered_prefix = rendered_text;
+                text.clone_into(rendered_prefix);
             }
         }
         Err(error) => eprintln!(
@@ -283,6 +348,9 @@ async fn publish_stream_batch<A: TelegramMessageApi>(
         ),
     }
 }
+
+const ATTACHMENT_NOTICE: &str =
+    "The full translation is too long for a message. Sending it as an attachment.";
 
 async fn deliver_stream_events<A: TelegramMessageApi>(
     api: &A,
@@ -322,6 +390,20 @@ async fn deliver_stream_events<A: TelegramMessageApi>(
                 }
             }
             StreamEvent::AllDone(text) => {
+                if exceeds_inline_limit(&text) {
+                    if let Some((message_id, _)) = sent_message {
+                        if api
+                            .edit_message(chat_id, message_id, ATTACHMENT_NOTICE)
+                            .await
+                            .is_err()
+                        {
+                            eprintln!(
+                                "hymt telegram: could not replace partial preview before upload"
+                            );
+                        }
+                    }
+                    break;
+                }
                 batch.replace_with_final(text);
                 publish_stream_batch(
                     api,
@@ -332,6 +414,11 @@ async fn deliver_stream_events<A: TelegramMessageApi>(
                     StreamPublishMode::Force,
                 )
                 .await;
+                if !batch.text().is_empty()
+                    && sent_message.as_ref().map(|(_, text)| text.as_str()) != Some(batch.text())
+                {
+                    bail!("Telegram failed to deliver the complete translation");
+                }
                 break;
             }
         }
@@ -348,6 +435,7 @@ pub async fn run_telegram_bot(
     config: &HotConfig,
     no_cache: bool,
     refresh_app_cache: bool,
+    refresh_cache: bool,
 ) -> Result<()> {
     config.maybe_reload()?;
     if !config.telegram_enabled() {
@@ -388,7 +476,8 @@ pub async fn run_telegram_bot(
     let client = TranslationClient::new(config.clone())
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_cache_bypass(no_cache)
-        .with_app_cache_refresh(refresh_app_cache);
+        .with_app_cache_refresh(refresh_app_cache)
+        .with_cache_refresh(refresh_cache);
     let mut offset: i64 = 0;
     let shutdown = Arc::new(AtomicBool::new(false));
     for signal in [
@@ -431,16 +520,18 @@ pub async fn run_telegram_bot(
         };
 
         let api = TelegramHttpApi::new(&http, &token);
+        let bot_id = token
+            .split_once(':')
+            .and_then(|(id, _)| id.parse::<i64>().ok())
+            .filter(|id| *id > 0);
         for update in updates {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
             offset = update.update_id + 1;
             poll_token = token.clone();
-            if let Err(e) = handle_update(
-                config, &api, &client, &segmenter, &history, no_cache, update,
-            )
-            .await
+            if let Err(e) =
+                handle_update(config, &api, &client, &segmenter, &history, bot_id, update).await
             {
                 eprintln!("hymt telegram: update error: {e:#}");
             }
@@ -482,8 +573,8 @@ pub async fn run_telegram_bot(
     Ok(())
 }
 
-fn telegram_cache_enabled(config: &HotConfig, no_cache: bool, client: &TranslationClient) -> bool {
-    (config.application_cache_enabled() || client.app_cache_refresh()) && !no_cache
+fn telegram_cache_enabled(config: &HotConfig, client: &TranslationClient) -> bool {
+    (config.application_cache_enabled() || client.app_cache_refresh()) && !client.cache_bypass()
 }
 
 /// True when this process no longer maps the path it was started as.
@@ -503,22 +594,46 @@ pub(crate) async fn handle_update<A>(
     client: &TranslationClient,
     segmenter: &Segmenter,
     history: &HistoryDB,
-    no_cache: bool,
+    bot_id: Option<i64>,
     update: Update,
 ) -> Result<()>
 where
     A: TelegramDocumentApi + Clone + Send + Sync + 'static,
 {
-    let Some(message) = update.message else {
+    let Some(mut message) = update.message else {
         return Ok(());
     };
-    let client = &client.clone().with_deferred_preflight(true);
+    let history = &HistoryDB::new(history.path()).with_memory_scope(&message.memory_scope(bot_id));
+    let command = message.take_cache_command();
+    let client = &match command {
+        Some(CacheCommand::Bypass) => client.with_cache_bypass(true),
+        Some(CacheCommand::Refresh) if !client.cache_bypass() => {
+            client.clone().with_cache_refresh(true)
+        }
+        _ => client.clone(),
+    }
+    .with_deferred_preflight(true);
     let chat_id = message.chat.id;
     let chat_kind = match message.chat.chat_type.as_str() {
         "private" => ChatKind::Private,
         "group" | "supergroup" => ChatKind::Group,
         _ => ChatKind::Other,
     };
+
+    if command.is_some()
+        && authorize_chat(
+            chat_kind,
+            chat_id,
+            config.telegram_mode(),
+            &config.telegram_owners(),
+            &config.telegram_groups(),
+        ) != AuthDecision::Allowed
+    {
+        if chat_kind == ChatKind::Private {
+            api.send_message(chat_id, denial_text()).await?;
+        }
+        return Ok(());
+    }
 
     if let Some(text) = message.text {
         let incoming = IncomingTextMessage {
@@ -537,6 +652,7 @@ where
         );
 
         return match action {
+            BotAction::Claimed { .. } | BotAction::AlreadyOwner if command.is_some() => Ok(()),
             BotAction::Ignore => Ok(()),
             BotAction::Help => api
                 .send_message(incoming.chat_id, help_text())
@@ -566,8 +682,9 @@ where
                     client,
                     segmenter,
                     history,
-                    cache_enabled: telegram_cache_enabled(config, no_cache, client),
+                    cache_enabled: telegram_cache_enabled(config, client),
                 };
+                let target_lang = ctx.automatic_target(&text, &TemplateType::Default, target_lang);
                 let chat_action_repeater =
                     spawn_chat_action_repeater(api.clone(), incoming.chat_id, CHAT_ACTION_TYPING);
                 let translation = translate_after_chat_action(
@@ -606,7 +723,11 @@ where
                 if outcome.is_completeness_degraded() {
                     outcome.report_completeness_degraded();
                 }
-                if stream {
+                if exceeds_inline_limit(&outcome.text) {
+                    let suffix = target_lang_path_suffix(&target_lang)?;
+                    let filename = format!("translated.{suffix}.txt");
+                    api.send_document(chat_id, &filename, &outcome.text).await
+                } else if stream {
                     Ok(())
                 } else {
                     api.send_message(incoming.chat_id, &outcome.text)
@@ -618,10 +739,13 @@ where
     }
 
     let Some(document) = message.document else {
+        if command.is_some() {
+            api.send_message(chat_id, help_text()).await?;
+        }
         return Ok(());
     };
     handle_document_update(
-        config, api, client, segmenter, history, no_cache, chat_id, chat_kind, document,
+        config, api, client, segmenter, history, chat_id, chat_kind, document,
     )
     .await
 }
@@ -633,7 +757,6 @@ async fn handle_document_update<A>(
     client: &TranslationClient,
     segmenter: &Segmenter,
     history: &HistoryDB,
-    no_cache: bool,
     chat_id: i64,
     chat_kind: ChatKind,
     document: Document,
@@ -691,8 +814,10 @@ where
                         client,
                         segmenter,
                         history,
-                        cache_enabled: telegram_cache_enabled(config, no_cache, client),
+                        cache_enabled: telegram_cache_enabled(config, client),
                     };
+                    let target_lang =
+                        ctx.automatic_target(&source, &TemplateType::Default, target_lang);
                     let outcome =
                         translate_text(&source, &target_lang, &TemplateType::Default, &opts, &ctx)
                             .await
@@ -1034,14 +1159,8 @@ async fn send_document_upload(
     Ok(())
 }
 
-fn telegram_message_text(text: &str) -> String {
-    // Telegram accepts at most 4096 characters in a text message.
-    if text.chars().count() > TELEGRAM_INLINE_LIMIT {
-        let truncated: String = text.chars().take(TELEGRAM_INLINE_LIMIT - 1).collect();
-        format!("{truncated}…")
-    } else {
-        text.to_owned()
-    }
+fn exceeds_inline_limit(text: &str) -> bool {
+    text.chars().nth(TELEGRAM_INLINE_LIMIT).is_some()
 }
 
 async fn send_chat_action(http: &Client, token: &str, chat_id: i64, action: &str) -> Result<()> {
@@ -1076,7 +1195,7 @@ async fn send_message_id(http: &Client, token: &str, chat_id: i64, text: &str) -
     let url = format!("{API_BASE}/bot{token}/sendMessage");
     let payload = json!({
         "chat_id": chat_id,
-        "text": telegram_message_text(text),
+        "text": text,
         "disable_web_page_preview": true,
     });
     let resp = match http.post(&url).json(&payload).send().await {
@@ -1114,7 +1233,7 @@ async fn edit_message(
     let payload = json!({
         "chat_id": chat_id,
         "message_id": message_id,
-        "text": telegram_message_text(text),
+        "text": text,
         "disable_web_page_preview": true,
     });
 
@@ -1216,11 +1335,17 @@ mod tests {
             std::fs::write(&path, config_body).unwrap();
             let config = HotConfig::from_path(&path).unwrap();
             let client = TranslationClient::new(config.clone()).unwrap();
-            assert_eq!(telegram_cache_enabled(&config, false, &client), expected);
-            assert!(!telegram_cache_enabled(&config, true, &client));
+            assert_eq!(telegram_cache_enabled(&config, &client), expected);
+            assert!(!telegram_cache_enabled(
+                &config,
+                &client.with_cache_bypass(true)
+            ));
             let refresh = client.with_app_cache_refresh(true);
-            assert!(telegram_cache_enabled(&config, false, &refresh));
-            assert!(!telegram_cache_enabled(&config, true, &refresh));
+            assert!(telegram_cache_enabled(&config, &refresh));
+            assert!(!telegram_cache_enabled(
+                &config,
+                &refresh.with_cache_bypass(true)
+            ));
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -1351,6 +1476,36 @@ mod tests {
         }
         drop(tx);
         deliver_stream_events(api, 42, rx, Duration::ZERO).await
+    }
+
+    #[tokio::test]
+    async fn overlong_stream_replaces_partial_preview_before_upload() {
+        let api = MockTelegramApi::default();
+        let tail = "x".repeat(4096);
+        deliver_mock_events(
+            &api,
+            vec![
+                StreamEvent::Token("start".into()),
+                StreamEvent::Token(tail.clone()),
+                StreamEvent::AllDone(format!("start{tail}")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            api.calls(),
+            vec![
+                TelegramCall::Send {
+                    chat_id: 42,
+                    text: "start".into()
+                },
+                TelegramCall::Edit {
+                    chat_id: 42,
+                    message_id: 777,
+                    text: ATTACHMENT_NOTICE.into()
+                },
+            ]
+        );
     }
 
     #[tokio::test]

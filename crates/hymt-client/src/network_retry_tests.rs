@@ -61,6 +61,34 @@ fn success() -> String {
 }
 
 #[tokio::test]
+async fn explicit_service_hit_cannot_satisfy_refresh_or_bypass() {
+    let hit = success().replace("MISS", "HIT");
+    let replies = vec![
+        hit.clone(),
+        hit.clone(),
+        hit,
+        interrupted_stream().replace("MISS", "MISS\r\nx-hymt-cache: HIT"),
+        success().replace("MISS", "MISS, hit"),
+        success(),
+    ];
+    let server = server(replies).await;
+    let (_fixture, client) = configured_client(&server.endpoint, Some(1));
+    let app = client.clone().with_app_cache_refresh(true);
+    for permitted in [&client, &app] {
+        assert_eq!(permitted.translate("fixture").await.unwrap(), "complete");
+    }
+    let refresh = client.clone().with_cache_refresh(true);
+    let bypass = client.with_cache_bypass(true);
+    for forced in [&refresh, &bypass, &refresh] {
+        assert!(matches!(
+            forced.translate("fixture").await,
+            Err(ClientError::UnexpectedCacheHit)
+        ));
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
 async fn named_specialist_rejects_redirect_with_completion_body() {
     let redirect = response(
         307,

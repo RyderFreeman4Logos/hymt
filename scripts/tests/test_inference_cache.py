@@ -115,7 +115,7 @@ class _Upstream(BaseHTTPRequestHandler):
         if self.path == "/tokenize":
             self._reply(200, b'{"tokens":[42]}')
             return
-        mode = payload.get("scenario", "ok")
+        mode = state.get("scenario", payload.get("scenario", "ok"))
         if mode == "error":
             self._reply(429, b'{"error":"original rate limit"}')
         elif mode == "length":
@@ -257,10 +257,10 @@ class CacheContracts(unittest.TestCase):
                 chunks.append(chunk)
         return b"".join(chunks)
 
-    def get_metadata(self, path="/props"):
+    def get_metadata(self, path: str = "/props", headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
         try:
-            conn.request("GET", path)
+            conn.request("GET", path, headers=headers or {})
             response = conn.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
@@ -1105,6 +1105,85 @@ os._exit(99)
             self.state["release"].set()
             pending.result(4)
         self.assertEqual("MISS", self.request({"model": "Hy-MT2-7B", "messages": ["inflight"]})[1]["X-Hymt-Cache"])
+
+    def test_refresh_replaces_only_after_complete_generation(self) -> None:
+        for stream, header in ((False, "X-Hymt-Cache-Refresh"), (True, "x-bf-eh-x-hymt-cache-refresh")):
+            with self.subTest(stream=stream):
+                payload = {"model": "Hy-MT2-7B", "stream": stream}
+                self.state["scenario"] = "ok"
+                original = self.request(payload)
+                before = self.state["posts"]
+                with patch.object(self.cache.store, "read", wraps=self.cache.store.read) as read:
+                    self.state["scenario"] = "sse_empty" if stream else "empty"
+                    refreshed = self.request(payload, {header: "1"})
+                    self.assertEqual(refreshed[1]["X-Hymt-Cache"], "MISS")
+                    self.assertEqual(refreshed[2], original[2].replace(b" translation ", b""))
+                    self.state["scenario"] = "sse_partial" if stream else "length"
+                    incomplete = self.request(payload, {header: "1"})
+                    self.assertNotEqual(incomplete[2], refreshed[2])
+                    self.state["scenario"] = "ok"
+                    bypass = self.request(payload, {header: "1", "X-Hymt-Cache-Bypass": "1"})
+                    self.assertEqual(bypass[1]["X-Hymt-Cache"], "BYPASS")
+                    read.assert_not_called()
+                hit = self.request(payload)
+                self.assertEqual(hit[1]["X-Hymt-Cache"], "HIT")
+                self.assertEqual(hit[2], refreshed[2])
+                self.assertEqual(self.state["posts"], before + 3)
+
+    def test_refresh_never_replays_offline_but_preserves_old_results(self) -> None:
+        self.state["props"]["eos_token"] = "."
+        token = {"content": "."}
+        self.assertEqual(self.request(token, path="/tokenize")[0], 200)
+        self.assertEqual(self.request()[1]["X-Hymt-Cache"], "MISS")
+        self.state["offline"] = True
+        refresh = {"X-Hymt-Cache-Refresh": "1"}
+        self.assertEqual(self.request(headers=refresh)[0], 503)
+        self.assertEqual(self.request(token, refresh, "/tokenize")[0], 503)
+        self.assertEqual(self.get_metadata(headers=refresh)[0], 503)
+        self.assertEqual(self.request()[1]["X-Hymt-Cache"], "HIT")
+        self.assertEqual(self.request(token, path="/tokenize")[1]["X-Hymt-Cache"], "HIT")
+        self.assertEqual(self.get_metadata()[1]["X-Hymt-Cache"], "HIT")
+
+    def test_refresh_does_not_join_older_flight_or_override_clear(self) -> None:
+        self.state["release"].clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(self.request)
+            self.assertTrue(self.state["entered"].wait(1))
+            self.state["entered"].clear()
+            refresh = pool.submit(self.request, headers={"X-Hymt-Cache-Refresh": "1"})
+            try:
+                self.assertTrue(self.state["entered"].wait(1))
+                self.cache.store.clear()
+            finally:
+                self.state["release"].set()
+            self.assertEqual(pending.result(4)[0], 200)
+            self.assertEqual(refresh.result(4)[0], 200)
+        self.assertEqual(self.request()[1]["X-Hymt-Cache"], "MISS")
+
+    def test_refresh_survives_an_older_miss_finishing_later(self) -> None:
+        read = self.cache.store.read
+        missed, release = threading.Event(), threading.Event()
+
+        def pause_miss(*args: object):
+            hit = read(*args)
+            if hit is None:
+                missed.set()
+                release.wait(2)
+            return hit
+
+        with patch.object(self.cache.store, "read", pause_miss), concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.request)
+            try:
+                self.assertTrue(missed.wait(1))
+                self.state["padding"] = 1
+                fresh = self.request(headers={"X-Hymt-Cache-Refresh": "1"})
+                self.assertEqual(fresh[2], _JSON + b" ")
+            finally:
+                self.state["padding"] = 0
+                release.set()
+            self.assertEqual(pending.result(4)[2], _JSON)
+        self.assertEqual(self.request()[2], fresh[2])
+        self.assertEqual(self.state["posts"], 2)
 
     @unittest.skipUnless(_MODULE, "shared service not implemented yet")
     def test_explicit_bypass_neither_reads_nor_writes_cache(self) -> None:

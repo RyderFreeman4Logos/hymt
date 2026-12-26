@@ -193,6 +193,18 @@ pub async fn build_batch_plan(
             )
         };
 
+        let replay_ctx = TranslationCtx {
+            config: &snapshot,
+            client,
+            segmenter,
+            history,
+            cache_enabled: application_cache_enabled,
+        };
+        let effective_lang = if explicit_target || opts.no_cache {
+            effective_lang
+        } else {
+            replay_ctx.automatic_target(&text, template, effective_lang)
+        };
         let effective_lang = language_spec_for_profile(&effective_lang, snapshot.model_profile()?)?
             .canonical_code
             .to_owned();
@@ -215,31 +227,37 @@ pub async fn build_batch_plan(
 
         let output_path = build_output_path(&path, &root, None, output_dir, suffix);
 
-        if application_cache_enabled && !client.app_cache_refresh() {
-            let replay_ctx = TranslationCtx {
-                config: &snapshot,
-                client,
-                segmenter,
-                history,
-                cache_enabled: true,
-            };
-            if let Ok(Some(replay)) = crate::translate::offline_replay::find_replay(
-                &text,
-                &effective_lang,
-                template,
-                prompt_opts,
-                &replay_ctx,
-                false,
-            ) {
+        if !opts.no_cache && !client.app_cache_refresh() {
+            let replay =
+                if crate::translate::memory::restore(&replay_ctx, &text, &effective_lang, template)
+                    .is_some()
+                {
+                    Some((segmenter.count_tokens(&text), 1))
+                } else if application_cache_enabled {
+                    crate::translate::offline_replay::find_replay(
+                        &text,
+                        &effective_lang,
+                        template,
+                        prompt_opts,
+                        &replay_ctx,
+                        false,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|r| (r.plan.source_tokens, r.plan.segment_count()))
+                } else {
+                    None
+                };
+            if let Some((source_tokens, segment_count)) = replay {
                 files.push(BatchFilePlan {
                     source_path: path,
                     relative_path: relative,
                     output_path,
                     target_lang: effective_lang,
                     text,
-                    source_tokens: replay.plan.source_tokens,
-                    segment_count: replay.plan.segment_count(),
-                    cached_segments: replay.plan.segment_count(),
+                    source_tokens,
+                    segment_count,
+                    cached_segments: segment_count,
                     estimated_seconds: Some(0.0),
                 });
                 continue;

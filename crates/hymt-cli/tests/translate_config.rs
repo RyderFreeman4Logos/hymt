@@ -301,6 +301,7 @@ async fn translate_config_rejects_invalid_fields_and_placeholder_changes_atomica
         ["--field", "/server/missing"].as_slice(),
         &["--field", "/server/message", "--field", "/server/message"],
         &["--field", "/server/message", "--refresh-app-cache"],
+        &["--field", "/server/message", "--refresh-cache"],
         &["--field", "/server/message", "--plan"],
     ] {
         let output = fixture

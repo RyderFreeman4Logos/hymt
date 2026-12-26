@@ -6,6 +6,86 @@ const SOURCE: &str =
     "This report explains why reliable translation history and cache behavior matter.";
 
 #[tokio::test]
+async fn reverse_restores_original_and_paragraphs_before_inference() {
+    let source = "Original title.\r\n\r\nFirst part.\r\n\r\nLast part.";
+    let server = start_capturing_mock_server(
+        [
+            "原来的标题。",
+            "第一部分。",
+            "最后一部分。",
+            "command translation",
+            "wrong",
+        ]
+        .into_iter()
+        .map(|text| MockResponse::Json(text.to_owned()))
+        .collect(),
+    )
+    .await;
+    let config = make_stream_config(&server.endpoint_url);
+    let settings = std::fs::read_to_string(config.path()).unwrap();
+    std::fs::write(
+        config.path(),
+        format!("{settings}\n[cache]\nreverse = true\n"),
+    )
+    .unwrap();
+    let config = HotConfig::from_path(config.path()).unwrap();
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let segmenter = fallback_segmenter();
+    let dir = tempfile::tempdir().unwrap();
+    let history = HistoryDB::new(dir.path().join("history.db"));
+    let ctx = TranslationCtx {
+        config: &config,
+        client: &client,
+        segmenter: &segmenter,
+        history: &history,
+        cache_enabled: false,
+    };
+    let opts = PromptOpts::default();
+    let template = TemplateType::Default;
+    let output = translate_text(source, "zh", &template, &opts, &ctx)
+        .await
+        .unwrap()
+        .text;
+    assert_eq!(output, "原来的标题。\n\r\n第一部分。\n\r\n最后一部分。");
+    let original = translate_text(&output, "en", &template, &opts, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(original.text, source);
+    let (tx, mut rx) = mpsc::channel(4);
+    let part = translate_text_stream(
+        "第一部分。\n\r\n最后一部分。",
+        "en",
+        &template,
+        &opts,
+        &ctx,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(part.text, "First part.\r\n\r\nLast part.");
+    assert_eq!(rx.recv().await, Some(StreamEvent::Token(part.text.clone())));
+    assert_eq!(rx.recv().await, Some(StreamEvent::AllDone(part.text)));
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    let cache = ExecCache::with_user_path(dir.path().join("shared.db"), dir.path().join("user.db"));
+    let command = translate_cached(
+        "echo",
+        "test",
+        "第一部分。",
+        "en",
+        &cache,
+        &opts,
+        &TranslationCtx {
+            cache_enabled: true,
+            ..ctx
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(command, "command translation");
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn disabled_whole_cache_bypasses_existing_tiers_and_preserves_history() {
     for shared in [false, true] {
         let planning = make_stream_config("http://127.0.0.1:1/v1");
@@ -1158,4 +1238,122 @@ async fn completed_empty_output_populates_and_replays_offline_proof() {
         assert_eq!(fixture.record.output_text.as_deref(), Some(""));
         assert!(fixture.candidate(&fixture.fresh(), streaming));
     }
+}
+
+#[tokio::test]
+async fn reverse_indexes_verified_forward_replays_and_treats_json_as_atomic() {
+    let server = start_capturing_mock_server(
+        ["第一段。", "第二段。", r#"{\"a\":\"你好\"}"#, "new answer"]
+            .into_iter()
+            .map(|text| MockResponse::Json(text.to_owned()))
+            .collect(),
+    )
+    .await;
+    let config = make_stream_config(&server.endpoint_url);
+    let settings = std::fs::read_to_string(config.path()).unwrap();
+    std::fs::write(
+        config.path(),
+        format!("{settings}\n[cache]\nenabled = true\nreverse = true\n"),
+    )
+    .unwrap();
+    let config = HotConfig::from_path(config.path()).unwrap();
+    config.set_backend_runtime_info(
+        hymt_core::runtime::BackendRuntimeInfo::from_llama_cpp_props(
+            &serde_json::json!({"model":"test-model", "n_ctx_per_seq":512}),
+            123,
+        )
+        .unwrap(),
+    );
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let segmenter = fallback_segmenter();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let first = HistoryDB::new(path.clone()).with_memory_scope("first");
+    let second = HistoryDB::new(path.clone()).with_memory_scope("second");
+    let ctx = TranslationCtx {
+        config: &config,
+        client: &client,
+        segmenter: &segmenter,
+        history: &first,
+        cache_enabled: true,
+    };
+    let opts = PromptOpts::default();
+    let template = TemplateType::Default;
+    let src = "First part.\n\nSecond part.";
+    let output = translate_text(src, "zh", &template, &opts, &ctx)
+        .await
+        .unwrap()
+        .text;
+    let ctx = TranslationCtx {
+        history: &second,
+        ..ctx
+    };
+    assert_eq!(
+        second.restore_translation(&output, "zh", "en").unwrap(),
+        None
+    );
+    let replayed = translate_text(src, "zh", &template, &opts, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(replayed.text, output);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        second
+            .restore_translation("第一段。", "zh", "en")
+            .unwrap()
+            .as_deref(),
+        Some("First part.")
+    );
+
+    let json = "{\n\n\"a\":\"Hello\"\n}\n";
+    let result = translate_text(json, "zh", &template, &opts, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .restore_translation(&result.text, "zh", "en")
+            .unwrap()
+            .as_deref(),
+        Some(json)
+    );
+    assert_eq!(
+        second
+            .restore_translation(result.text.trim_end(), "zh", "en")
+            .unwrap(),
+        None
+    );
+    let refresh = client.clone().with_cache_refresh(true);
+    let fresh = translate_text(
+        "第一段。",
+        "en",
+        &template,
+        &opts,
+        &TranslationCtx {
+            client: &refresh,
+            ..ctx
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh.text, "new answer");
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+
+    let mixed = "标题。\nhttps://example.com/very-long-path-of-preserved-literals";
+    memory::remember(&ctx, "Heading", mixed, "zh", &template, vec![]);
+    assert_eq!(ctx.automatic_target(mixed, &template, "zh".into()), "en");
+    memory::remember(&ctx, "好的", "OK", "en", &template, vec![]);
+    memory::remember(&ctx, "可以", "OK", "en", &template, vec![]);
+    memory::remember(&ctx, "All right", "OK", "zh", &template, vec![]);
+    assert_eq!(ctx.automatic_target("OK", &template, "zh".into()), "zh");
+    assert!(memory::restore(&ctx, "OK", "zh", &template).is_none());
+    let bypass = client.with_cache_bypass(true);
+    for client in [&refresh, &bypass] {
+        let special = TranslationCtx { client, ..ctx };
+        assert_eq!(
+            special.automatic_target(mixed, &template, "zh".into()),
+            "zh"
+        );
+    }
+    memory::remember(&ctx, "第一段。", "第一段。", "zh", &template, vec![]);
+    assert!(memory::restore(&ctx, "第一段。", "en", &template).is_none());
 }

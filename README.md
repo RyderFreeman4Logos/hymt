@@ -296,7 +296,25 @@ force_translate_all = false    # default: false; set true to translate all non-c
 
 ## Smart segmentation and cache reuse
 
-Application segment and whole-output caches default to off. Set `[cache].enabled = true` to opt in. `--refresh-app-cache` skips existing application-cache entries, makes the current translation requests, and writes eligible new results back; it works even while `[cache].enabled = false` and does not change that default. The service inference cache may still reuse identical requests. `--no-cache` instead bypasses both application and service cache reads and writes; it conflicts with `--refresh-app-cache`. Both flags apply to normal translation, batch, man/info, exec and Telegram commands. Disabling application caches preserves old entries, translation history, timing estimates and recall. Protocol-completeness retries bypass service caching without changing sibling requests; network retries preserve the original request and cache headers. `hymt exec precache` explicitly populates application caches even with the default setting; combining it with either cache override flag is rejected.
+To enable forward reuse and local reverse translation memory, merge these keys into your config.
+
+```toml
+[cache]
+enabled = true
+reverse = true
+```
+
+Both options default to off. With `reverse`, HYMT saves the exact input and completed output of default-template translations as **plaintext** in the local history database. It assumes the other member of your configured primary/secondary language pair is the source. A unique exact match in the opposite direction returns the original before backend preflight, even after changing models. Full outputs and aligned, contiguous complete paragraphs qualify. Preserve the translated separators. Edits, ambiguous originals, partial sentences and incomplete jobs cannot establish a reverse match. Historical hashes alone cannot recover originals. Use `-o original.md` to avoid the terminal's extra newline. Telegram memory is separate from local commands and scoped to bot, chat and sender. `hymt history --clear` removes this memory along with history. Turning off caching preserves existing data.
+
+| This translation only | CLI | Telegram |
+| --- | --- | --- |
+| Skip cache reads and writes, retain ordinary history | `hymt --no-cache input.md` | `/nocache` |
+| Generate again and replace eligible entries on success | `hymt --refresh-cache input.md` | `/refreshcache` |
+| Refresh the application caches, allow service hits | `hymt --refresh-app-cache input.md` | — |
+
+Use a Telegram command before text, as the document caption, or as a reply to your own original message. Send the next request normally. A bot started with `--no-cache` always bypasses caching. The three CLI overrides are mutually exclusive. Full refresh requires an updated HYMT inference cache service (`just install-inference-cache`) or a direct model endpoint. A third-party proxy may ignore cache headers. Refresh can produce identical text. It never erases prior translation pairs or opts you into storing originals.
+
+The flags apply to text, files, batch, man/info, exec and Telegram. Both refresh flags enable eligible application cache writes for that run even when `enabled = false`. Protocol-completeness retries bypass service caching without changing sibling requests. Network retries preserve the original request and cache headers. `hymt exec precache` explicitly populates application caches even with the default setting and rejects cache overrides.
 
 With `[cache].enabled = true`, eligible completed runs also retain a bounded proof alongside the task output. Matching source, target, current rendered prompts and adapter request bytes, tokenizer, ordered ownership plan, limits and transport policy can replay locally before remote preflight, including strict preflight, when the service is unreachable. Historical runtime evidence stays inside replay validation and never authorizes new requests or cold timing samples. Missing, legacy, corrupt or changed evidence falls through to normal live behavior without emitting a tentative prefix. Complete runs with Verified identity qualify when every segment succeeds with its original logical prompt. Successful network retries resend the identical request and may populate proofs; protocol-completeness retries use a revised prompt and do not. Degraded results and legacy segment-cache hits do not populate proofs. Network retries and offline replays never calibrate cold timing. Stream and buffered request contracts remain separate. `hymt history --clear` deletes these proofs with their tasks. Replay checks request and transport evidence, without judging model text or attesting to the current backend.
 

@@ -5,6 +5,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::CacheError;
 
+mod memory;
+pub use memory::TranslationSpan;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,21 +171,23 @@ pub fn format_duration(seconds: f64) -> String {
 
 pub struct HistoryDB {
     path: PathBuf,
+    memory_scope: String,
+    stdout_framing: bool,
 }
 
 impl HistoryDB {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_owned(),
+            memory_scope: "local".into(),
+            stdout_framing: false,
         }
     }
 }
 
 impl Default for HistoryDB {
     fn default() -> Self {
-        Self {
-            path: history_path(),
-        }
+        Self::new(history_path())
     }
 }
 
@@ -275,32 +280,50 @@ impl HistoryDB {
         content_hash: &str,
         scope: SegmentCacheScope<'_>,
     ) -> Result<Option<String>, CacheError> {
+        self.find_segment_sequence(std::iter::once(content_hash), scope)
+            .map(|rows| rows.and_then(|mut values| values.pop()))
+    }
+
+    /// Read a complete ordered run under one connection, preserving repeated segments.
+    pub fn find_segment_sequence<'a>(
+        &self,
+        hashes: impl Iterator<Item = &'a str>,
+        scope: SegmentCacheScope<'_>,
+    ) -> Result<Option<Vec<String>>, CacheError> {
+        use rusqlite::OptionalExtension;
         let conn = match self.connect_if_exists()? {
             Some(c) => c,
             None => return Ok(None),
         };
         ensure_schema(&conn)?;
-        let result = conn.query_row(
+        let mut query = conn.prepare(
             "SELECT translated_text FROM segment_cache
              WHERE content_hash = ?1 AND target_lang = ?2
                AND template_type = ?3 AND options_hash = ?4 AND profile_id = ?5
                AND inference_fingerprint = ?6
              LIMIT 1",
-            rusqlite::params![
-                content_hash,
-                scope.target_lang,
-                scope.template_type,
-                scope.options_hash,
-                scope.profile_id,
-                scope.inference_fingerprint,
-            ],
-            |row| row.get::<_, String>(0),
-        );
-        match result {
-            Ok(text) => Ok(Some(text)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(CacheError::Db(e)),
+        )?;
+        let mut values = Vec::new();
+        for content_hash in hashes {
+            let Some(text) = query
+                .query_row(
+                    rusqlite::params![
+                        content_hash,
+                        scope.target_lang,
+                        scope.template_type,
+                        scope.options_hash,
+                        scope.profile_id,
+                        scope.inference_fingerprint,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            values.push(text);
         }
+        Ok(Some(values))
     }
 
     /// Remove one invalid cache row only while it still contains the value read.
@@ -687,8 +710,15 @@ impl HistoryDB {
             None => return Ok(0),
         };
         ensure_schema(&conn)?;
-        conn.execute("DELETE FROM segment_cache", [])?;
-        let deleted = conn.execute("DELETE FROM tasks", [])?;
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS memory_spans;
+             DROP TABLE IF EXISTS memory_pairs;
+             DROP TABLE IF EXISTS memory_texts;
+             DELETE FROM segment_cache;",
+        )?;
+        let deleted = tx.execute("DELETE FROM tasks", [])?;
+        tx.commit()?;
         Ok(deleted)
     }
 

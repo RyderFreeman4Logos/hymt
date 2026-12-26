@@ -53,6 +53,7 @@ fn retryable_send(error: &reqwest::Error) -> bool {
 }
 
 pub(super) async fn connect<F>(
+    require_generation: bool,
     request: impl Fn() -> F,
     budget: &mut RetryBudget,
 ) -> Result<Response, ClientError>
@@ -62,6 +63,17 @@ where
     loop {
         match request().await?.send().await {
             Ok(response) => {
+                // Reject stale bytes before either streaming them or retrying a partial body.
+                if require_generation
+                    && response
+                        .headers()
+                        .get_all("x-hymt-cache")
+                        .iter()
+                        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+                        .any(|marker| marker.trim_ascii().eq_ignore_ascii_case(b"HIT"))
+                {
+                    return Err(ClientError::UnexpectedCacheHit);
+                }
                 let status = response.status().as_u16();
                 if status < 400 {
                     return Ok(response);
@@ -85,6 +97,7 @@ where
 }
 
 pub(super) async fn json<T: DeserializeOwned, F>(
+    require_generation: bool,
     request: impl Fn() -> F,
     budget: &mut RetryBudget,
 ) -> Result<(T, HeaderMap, bool), ClientError>
@@ -92,7 +105,7 @@ where
     F: Future<Output = Result<RequestBuilder, ClientError>>,
 {
     loop {
-        let response = connect(&request, budget).await?;
+        let response = connect(require_generation, &request, budget).await?;
         if !response.status().is_success() {
             return Err(http_error(response.status().as_u16(), &[]));
         }

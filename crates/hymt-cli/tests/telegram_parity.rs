@@ -187,7 +187,16 @@ async fn bot(home: &Path, source: &str, filename: Option<&str>) -> (anyhow::Resu
         "mime_type": filename.is_none().then_some("text/markdown"), "file_size": source.len()}}
     }))
     .unwrap();
-    let result = handle_update(&config, &api, &client, &segmenter, &history, false, update).await;
+    let result = handle_update(
+        &config,
+        &api,
+        &client,
+        &segmenter,
+        &history,
+        Some(7),
+        update,
+    )
+    .await;
     (result, api)
 }
 
@@ -204,7 +213,7 @@ async fn bot_text(
         "update_id": 1, "message": {"chat": {"id": 42, "type": "private"}, "text": source}
     }))
     .unwrap();
-    let result = handle_update(&config, &api, &client, segmenter, &history, false, update).await;
+    let result = handle_update(&config, &api, &client, segmenter, &history, Some(7), update).await;
     (result, api)
 }
 
@@ -513,6 +522,232 @@ async fn cli_and_telegram_document_share_requests_cache_and_output() {
                 .map(|request| request["cache"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             ["MISS", "MISS", "HIT", "HIT", "HIT", "HIT"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn telegram_cache_controls_apply_only_to_the_current_text_document_or_reply() {
+    let fixture = Fixture::new();
+    let home = fixture.configure();
+    let path = home.join(".config/hymt/config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[cache]", "[cache]\nreverse=true")
+        .replace(
+            "mode=\"owners\"",
+            "mode=\"groups\"\ngroups=[-100,-101]\nstream=false",
+        );
+    std::fs::write(&path, config).unwrap();
+    let config = HotConfig::from_path(path).unwrap();
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let history = HistoryDB::new(home.join("bot-history.db"));
+    let segmenter = Segmenter::fallback();
+    let source = "MEMORYOWNER preserves this exact English paragraph.";
+    let translated = "翻译测试保留了原始段落及其格式。";
+    let fresh = "A fresh translation.";
+    let chat = json!({"id": -100, "type": "supergroup"});
+    let document = json!({"file_id": "fixture-id", "file_name": "sample.txt"});
+    let reply = json!({"chat": chat, "from": {"id": 42}, "document": document});
+    let mut requests = 0;
+    for (mut message, payload, expected, provenance) in [
+        (json!({"document": document}), source, translated, "MISS"),
+        (json!({"text": translated}), "", source, ""),
+        (
+            json!({"text": format!("/nocache {translated}")}),
+            "",
+            fresh,
+            "BYPASS",
+        ),
+        (json!({"text": translated}), "", source, ""),
+        (
+            json!({"caption": "/refreshcache", "document": document}),
+            source,
+            translated,
+            "MISS",
+        ),
+        (
+            json!({"text": "/nocache@Bot", "reply_to_message": reply}),
+            translated,
+            fresh,
+            "BYPASS",
+        ),
+        (json!({"document": document}), translated, source, ""),
+        (
+            json!({"text": format!("/refreshcache {source}")}),
+            "",
+            translated,
+            "MISS",
+        ),
+        (
+            json!({"caption": "/nocache", "document": document}),
+            source,
+            translated,
+            "BYPASS",
+        ),
+        (json!({"text": source}), "", translated, "HIT"),
+        (
+            json!({"text": "/nocache MEMORYOWNER a different original."}),
+            "",
+            translated,
+            "BYPASS",
+        ),
+        (json!({"text": translated}), "", source, ""),
+    ] {
+        message["chat"] = chat.clone();
+        message["from"] = json!({"id": 42});
+        let update = serde_json::from_value(json!({"update_id": 1, "message": message})).unwrap();
+        let api = FakeBot::new(payload);
+        handle_update(
+            &config,
+            &api,
+            &client,
+            &segmenter,
+            &history,
+            Some(7),
+            update,
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.replies(), [("message".into(), expected.into())]);
+        let records = fixture.records("requests.jsonl");
+        if !provenance.is_empty() {
+            assert_eq!(records[requests]["cache"], provenance);
+            requests += 1;
+        }
+        assert_eq!(records.len(), requests);
+    }
+    assert_eq!(fixture.records("upstream.jsonl").len(), requests - 1);
+
+    let update = serde_json::from_value(json!({
+        "update_id": 2, "message": {
+            "chat": chat, "from": {"id": 42}, "text": format!("/refreshcache {source}")
+        }
+    }))
+    .unwrap();
+    let api = FakeBot::new("");
+    handle_update(
+        &config,
+        &api,
+        &client.with_cache_bypass(true),
+        &segmenter,
+        &history,
+        Some(7),
+        update,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.records("requests.jsonl")[requests]["cache"],
+        "BYPASS"
+    );
+
+    for (bot, chat, sender, anonymous) in [
+        (8, -100, Some(42), false),
+        (7, -101, Some(42), false),
+        (7, -100, Some(43), false),
+        (7, -100, None, false),
+        (7, -100, Some(42), true),
+    ] {
+        let update = serde_json::from_value(json!({
+            "update_id": 2, "message": {
+                "chat": {"type": "supergroup", "id": chat},
+                "from": sender.map(|id| json!({"id": id})),
+                "sender_chat": anonymous.then(|| json!({"id": chat})),
+                "text": translated
+            }
+        }))
+        .unwrap();
+        let api = FakeBot::new("");
+        handle_update(
+            &config,
+            &api,
+            &client,
+            &segmenter,
+            &history,
+            Some(bot),
+            update,
+        )
+        .await
+        .unwrap();
+        assert_eq!(api.replies(), [("message".into(), fresh.into())]);
+    }
+}
+
+#[tokio::test]
+async fn telegram_cache_commands_cannot_claim_access_or_download_another_users_reply() {
+    let fixture = Fixture::new();
+    let home = fixture.configure();
+    let path = home.join(".config/hymt/config.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[telegram]", "[telegram]\nclaim_password=\"test-only\"");
+    std::fs::write(&path, config).unwrap();
+    let config = HotConfig::from_path(path).unwrap();
+    let client = TranslationClient::new(config.clone()).unwrap();
+    let history = HistoryDB::new(home.join("bot-history.db"));
+    let segmenter = Segmenter::fallback();
+    let document = json!({"file_id": "fixture-id", "file_name": "sample.txt"});
+    let unauthorized = json!({"id": 43, "type": "private"});
+    let owner = json!({"id": 42, "type": "private"});
+    for message in [
+        json!({"chat": {"id":-444,"type":"supergroup"}, "text": "/nocache"}),
+        json!({"chat": {"id":-444,"type":"channel"}, "caption": "/refreshcache"}),
+        json!({"chat": unauthorized, "text": "/refreshcache"}),
+        json!({"chat": unauthorized, "text": "/nocache /claim test-only"}),
+        json!({"chat": unauthorized, "text": "/refreshcache FIRSTOWNER"}),
+        json!({"chat": unauthorized, "caption": "/nocache", "document": document}),
+        json!({"chat": owner, "from": {"id": 42}, "text": "/refreshcache",
+            "reply_to_message": {"chat": owner, "from": {"id": 43}, "document": document}}),
+        json!({"chat": owner, "text": "/nocache", "reply_to_message": {"chat": owner, "document": document}}),
+    ] {
+        let chat_id = message["chat"]["id"].as_i64().unwrap();
+        let update = serde_json::from_value(json!({"update_id": 1, "message": message})).unwrap();
+        let api = FakeBot::new("FIRSTOWNER");
+        handle_update(
+            &config,
+            &api,
+            &client,
+            &segmenter,
+            &history,
+            Some(7),
+            update,
+        )
+        .await
+        .unwrap();
+        if chat_id < 0 {
+            assert!(api.replies().is_empty());
+        } else if chat_id == 43 {
+            assert!(api.replies()[0].1.starts_with("Unauthorized."));
+        }
+        assert!(api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(kind, _)| kind == "message"));
+        assert_eq!(config.telegram_owners(), [42]);
+    }
+    assert!(fixture.records("requests.jsonl").is_empty());
+}
+
+#[tokio::test]
+async fn telegram_long_text_returns_complete_attachment_in_both_modes() {
+    let fixture = Fixture::new();
+    let home = fixture.configure();
+    let path = home.join(".config/hymt/config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    for stream in [true, false] {
+        std::fs::write(
+            &path,
+            config.replace("[telegram]", &format!("[telegram]\nstream={stream}")),
+        )
+        .unwrap();
+        let (result, api) = bot_text(&home, LONG_SOURCE, &Segmenter::fallback()).await;
+        result.unwrap();
+        assert_eq!(
+            api.replies(),
+            [("document:translated.zh-cn.txt".into(), "L".repeat(4100))]
         );
     }
 }

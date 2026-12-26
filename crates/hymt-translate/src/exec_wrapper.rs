@@ -188,8 +188,20 @@ pub(crate) async fn translate_cached(
         }
     }
 
-    let outcome =
-        translate_text(text, target_lang, &TemplateType::Default, prompt_opts, ctx).await?;
+    // Command output uses a separate persistent cache. Never copy private originals into it.
+    let history = HistoryDB::new(ctx.history.path()).with_memory_scope("");
+    let local = TranslationCtx {
+        history: &history,
+        ..*ctx
+    };
+    let outcome = translate_text(
+        text,
+        target_lang,
+        &TemplateType::Default,
+        prompt_opts,
+        &local,
+    )
+    .await?;
     outcome.report_completeness_degraded();
     if outcome.is_completeness_degraded() {
         return Ok(outcome.text);
