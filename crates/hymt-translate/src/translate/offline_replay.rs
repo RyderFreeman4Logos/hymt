@@ -186,10 +186,54 @@ pub(crate) struct Replay {
     pub(crate) plan: TranslationPlan,
     pub(crate) record: TaskRecord,
     observed_at: u64,
+    options_hash: String,
 }
 
 impl Replay {
-    pub(super) fn finish(mut self, history: &HistoryDB) -> Result<TranslationOutcome> {
+    // A proof binds the whole output. Reuse per-paragraph ownership only if the
+    // current segment rows still reproduce that exact output.
+    fn aligned_spans(
+        &self,
+        ctx: &TranslationCtx<'_>,
+        source: &str,
+        output: &str,
+    ) -> Option<Vec<hymt_cache::history::TranslationSpan>> {
+        if !ctx.config.reverse_cache_enabled() || self.plan.original_paragraphs.len() < 2 {
+            return None;
+        }
+        let scope = SegmentCacheScope {
+            target_lang: &self.record.target_lang,
+            template_type: &self.record.template_type,
+            options_hash: &self.options_hash,
+            profile_id: &self.record.profile_id,
+            inference_fingerprint: &self.record.inference_fingerprint,
+        };
+        let mut completed = ctx
+            .history
+            .find_segment_sequence(
+                self.plan.segment_cache_hashes().iter().map(String::as_str),
+                scope,
+            )
+            .ok()??;
+        let mut spans = Vec::new();
+        let (body, _) = retained_original::finalize_with_notice(
+            source,
+            &self.plan,
+            &mut completed,
+            &mut Vec::new(),
+            false,
+            Some(&mut spans),
+        )
+        .ok()?;
+        (body == output).then_some(spans)
+    }
+
+    pub(super) fn finish(
+        mut self,
+        ctx: &TranslationCtx<'_>,
+        source: &str,
+        template: &TemplateType,
+    ) -> Result<TranslationOutcome> {
         let output = self
             .record
             .output_text
@@ -199,6 +243,7 @@ impl Replay {
             "Application cache replay: historical runtime observed_at={} (replay only)",
             self.observed_at
         );
+        let spans = self.aligned_spans(ctx, source, &output).unwrap_or_default();
         self.record.id = None;
         self.record.started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         self.record.finished_at = self.record.started_at.clone();
@@ -210,7 +255,15 @@ impl Replay {
         self.record.inference_fingerprint =
             format!("historical-replay:{}", self.record.inference_fingerprint);
         self.record.output_text = Some(output.clone());
-        if let Err(error) = history.insert_task(&self.record) {
+        memory::remember(
+            ctx,
+            source,
+            &output,
+            &self.record.target_lang,
+            template,
+            spans,
+        );
+        if let Err(error) = ctx.history.insert_task(&self.record) {
             eprintln!("Warning: failed to record cache replay: {error}");
         }
         Ok(TranslationOutcome {
@@ -272,6 +325,7 @@ pub(crate) fn find_replay(
                 plan,
                 record: record.clone(),
                 observed_at: runtime.observed_at_unix_secs,
+                options_hash: options,
             }))
         };
         if let Ok(Some(replay)) = validate() {

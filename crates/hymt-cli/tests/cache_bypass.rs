@@ -17,8 +17,14 @@ impl Drop for TestHome {
 }
 
 #[tokio::test]
-async fn cli_explicit_no_cache_bypasses_inference_cache_without_changing_default() {
-    for flag in [None, Some("--no-cache"), Some("--disable-cache")] {
+async fn cli_cache_controls_are_distinct_and_do_not_change_the_default() {
+    for flag in [
+        None,
+        Some("--no-cache"),
+        Some("--disable-cache"),
+        Some("--refresh-app-cache"),
+        Some("--refresh-cache"),
+    ] {
         let home = TestHome(std::env::temp_dir().join(format!(
             "hymt-cli-cache-bypass-{}-{:?}",
             std::process::id(),
@@ -62,11 +68,11 @@ async fn cli_explicit_no_cache_bypasses_inference_cache_without_changing_default
                     assert!(count > 0 && bytes.len() + count <= 32768);
                     bytes.extend_from_slice(&buffer[..count]);
                 }
+                observed.lock().unwrap().push(headers.to_ascii_lowercase());
                 let body = if headers.starts_with("GET /v1/models ") {
                     serde_json::json!({"data": [{"id": "test-model"}]}).to_string()
                 } else {
                     assert!(headers.starts_with("POST /v1/chat/completions "));
-                    observed.lock().unwrap().push(headers.to_ascii_lowercase());
                     serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"content": "这是用于验证缓存策略的完整合成翻译。"}}]}).to_string()
                 };
                 let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -139,13 +145,26 @@ async fn cli_explicit_no_cache_bypasses_inference_cache_without_changing_default
             String::from_utf8_lossy(&stderr)
         );
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        for name in ["x-hymt-cache-bypass", "x-bf-eh-x-hymt-cache-bypass"] {
-            assert_eq!(
-                requests[0].lines().any(|line| line == format!("{name}: 1")),
-                flag.is_some(),
-                "{flag:?}: {name}"
-            );
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("get /v1/models "));
+        assert!(requests[1].starts_with("post /v1/chat/completions "));
+        for prefix in ["x-hymt-cache", "x-bf-eh-x-hymt-cache"] {
+            for (mode, expected) in [
+                (
+                    "bypass",
+                    matches!(flag, Some("--no-cache" | "--disable-cache")),
+                ),
+                ("refresh", flag == Some("--refresh-cache")),
+            ] {
+                let header = format!("{prefix}-{mode}: 1");
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.lines().any(|line| line == header),
+                        expected,
+                        "{flag:?}: {header}"
+                    );
+                }
+            }
         }
     }
 }

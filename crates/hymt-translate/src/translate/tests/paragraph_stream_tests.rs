@@ -200,6 +200,7 @@ async fn paragraph_stream_fences_literals_and_replaces_a_failed_split_owner_once
             &mut completed,
             &mut degraded,
             true,
+            None,
         )
         .unwrap();
         stream.finish(&final_text).await.unwrap();

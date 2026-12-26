@@ -175,6 +175,10 @@ struct Cli {
     #[arg(long, global = true)]
     refresh_app_cache: bool,
 
+    /// Regenerate translations and replace eligible application and shared inference cache entries
+    #[arg(long, global = true, conflicts_with_all = ["no_cache", "refresh_app_cache"])]
+    refresh_cache: bool,
+
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -624,7 +628,12 @@ async fn run() -> Result<()> {
         anyhow::bail!("--plan supports only text, stdin, file input, and batch");
     }
 
-    if (cli.no_cache || cli.refresh_app_cache)
+    let cache_flags = CacheFlags {
+        no_cache: cli.no_cache,
+        refresh_app_cache: cli.refresh_app_cache || cli.refresh_cache,
+        refresh_cache: cli.refresh_cache,
+    };
+    if (cache_flags.no_cache || cache_flags.refresh_app_cache)
         && matches!(
             cli.cmd.as_ref(),
             Some(Cmd::Exec(ExecArgs {
@@ -639,8 +648,8 @@ async fn run() -> Result<()> {
     let structured_source;
     let structured_plan = if let Some(Cmd::TranslateConfig(args)) = &cli.cmd {
         anyhow::ensure!(
-            !cli.refresh_app_cache,
-            "translate-config bypasses caches and cannot use --refresh-app-cache"
+            !cache_flags.refresh_app_cache,
+            "translate-config bypasses caches and cannot use --refresh-app-cache or --refresh-cache"
         );
         anyhow::ensure!(cli.output.is_none(), "put --output after translate-config");
         structured_source = tokio::fs::read_to_string(&args.source)
@@ -698,9 +707,7 @@ async fn run() -> Result<()> {
             cli.cmd.as_ref(),
             Some(Cmd::Batch(BatchArgs { dry_run: true, .. }))
         )
-        && config.application_cache_enabled()
-        && !cli.no_cache
-        && !cli.refresh_app_cache
+        && cache_flags.can_replay(&config)
         && matches!(
             cli.cmd.as_ref(),
             None | Some(Cmd::Text(_))
@@ -715,16 +722,17 @@ async fn run() -> Result<()> {
         && should_run_backend_preflight(cli.cmd.as_ref())
         && !defer_translation_preflight
     {
-        let preflight = TranslationClient::new(config.clone())?
+        let preflight = make_client_with_concurrency(&config, cli.concurrency, cache_flags)?
             .preflight_backend()
             .await?;
         preflight.report_warnings();
     } else if matches!(cli.cmd.as_ref(), Some(Cmd::Telegram(_)))
         && should_run_llama_cpp_props_diagnostic(cli.cmd.as_ref())
     {
-        if let Some(diagnostic) = TranslationClient::new(config.clone())?
-            .llama_cpp_props_diagnostic()
-            .await
+        if let Some(diagnostic) =
+            make_client_with_concurrency(&config, cli.concurrency, cache_flags)?
+                .llama_cpp_props_diagnostic()
+                .await
         {
             eprintln!("{diagnostic}");
         }
@@ -755,10 +763,6 @@ async fn run() -> Result<()> {
     let target_lang = cli.lang.as_deref().unwrap_or(&default_lang);
     let explicit_target = cli.lang.is_some();
     let template = TemplateType::from(&cli.template);
-    let cache_flags = CacheFlags {
-        no_cache: cli.no_cache,
-        refresh_app_cache: cli.refresh_app_cache,
-    };
     let translate_flags = TranslateFlags {
         show_plan: cli.plan || cli.plan_json,
         plan_json: cli.plan_json,
@@ -1036,7 +1040,8 @@ fn make_client_with_concurrency(
             client
                 .with_cache_bypass(cache.no_cache)
                 .with_app_cache_refresh(cache.refresh_app_cache)
-                .with_deferred_preflight(cache.app_reads(config))
+                .with_cache_refresh(cache.refresh_cache)
+                .with_deferred_preflight(cache.can_replay(config))
         })
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -1141,11 +1146,14 @@ fn piped_stdin_placeholder(words: &[String], stdin_is_terminal: bool) -> bool {
 struct CacheFlags {
     no_cache: bool,
     refresh_app_cache: bool,
+    refresh_cache: bool,
 }
 
 impl CacheFlags {
-    fn app_reads(self, config: &HotConfig) -> bool {
-        config.application_cache_enabled() && !self.no_cache && !self.refresh_app_cache
+    fn can_replay(self, config: &HotConfig) -> bool {
+        (config.application_cache_enabled() || config.reverse_cache_enabled())
+            && !self.no_cache
+            && !self.refresh_app_cache
     }
 
     fn app_writes(self, config: &HotConfig) -> bool {
@@ -1319,7 +1327,7 @@ async fn run_translate_text(
 
     let text = words.join(" ");
     let segmenter = make_plan_segmenter(config, flags.plan_json)?;
-    let history = HistoryDB::default();
+    let history = HistoryDB::default().with_stdout_framing(flags.output_path.is_none());
     let effective_lang = if explicit_target {
         target_lang.to_owned()
     } else {
@@ -1388,7 +1396,7 @@ async fn run_translate_stdin(
     }
     // Stdin content is always text; never interpret as a file path.
     let segmenter = make_plan_segmenter(config, flags.plan_json)?;
-    let history = HistoryDB::default();
+    let history = HistoryDB::default().with_stdout_framing(flags.output_path.is_none());
     let effective_lang = if explicit_target {
         target_lang.to_owned()
     } else {
@@ -1448,7 +1456,7 @@ async fn run_translate_path(
 ) -> Result<()> {
     let text = std::fs::read_to_string(path)?;
     let segmenter = make_plan_segmenter(config, flags.plan_json)?;
-    let history = HistoryDB::default();
+    let history = HistoryDB::default().with_stdout_framing(flags.output_path.is_none());
     let effective_lang = if explicit_target {
         target_lang.to_owned()
     } else {
@@ -1615,7 +1623,13 @@ async fn run_telegram(args: TelegramArgs, config: &HotConfig, cache: CacheFlags)
 
     #[cfg(feature = "telegram")]
     {
-        telegram::run_telegram_bot(config, cache.no_cache, cache.refresh_app_cache).await
+        telegram::run_telegram_bot(
+            config,
+            cache.no_cache,
+            cache.refresh_app_cache,
+            cache.refresh_cache,
+        )
+        .await
     }
     #[cfg(not(feature = "telegram"))]
     {
@@ -2473,6 +2487,20 @@ Options:\n  --source-id <SOURCE_ID>\n  --context-only\n";
         }
         assert!(Cli::try_parse_from(["hymt", "--refresh-app-cache", "--no-cache"]).is_err());
         assert!(Cli::try_parse_from(["hymt", "--disable-cache", "--refresh-app-cache"]).is_err());
+    }
+
+    #[test]
+    fn refresh_cache_conflicts_with_other_cache_modes() {
+        for flag in ["--no-cache", "--disable-cache", "--refresh-app-cache"] {
+            assert!(Cli::try_parse_from(["hymt", flag, "--refresh-cache"]).is_err());
+        }
+        for cmd in ["telegram", "batch", "translate-doc"] {
+            let mut args = vec!["hymt", cmd, "--refresh-cache"];
+            if cmd != "telegram" {
+                args.push("docs");
+            }
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 
     #[test]

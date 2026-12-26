@@ -215,31 +215,44 @@ pub async fn build_batch_plan(
 
         let output_path = build_output_path(&path, &root, None, output_dir, suffix);
 
-        if application_cache_enabled && !client.app_cache_refresh() {
+        if !opts.no_cache && !client.app_cache_refresh() {
             let replay_ctx = TranslationCtx {
                 config: &snapshot,
                 client,
                 segmenter,
                 history,
-                cache_enabled: true,
+                cache_enabled: application_cache_enabled,
             };
-            if let Ok(Some(replay)) = crate::translate::offline_replay::find_replay(
-                &text,
-                &effective_lang,
-                template,
-                prompt_opts,
-                &replay_ctx,
-                false,
-            ) {
+            let replay =
+                if crate::translate::memory::restore(&replay_ctx, &text, &effective_lang, template)
+                    .is_some()
+                {
+                    Some((segmenter.count_tokens(&text), 1))
+                } else if application_cache_enabled {
+                    crate::translate::offline_replay::find_replay(
+                        &text,
+                        &effective_lang,
+                        template,
+                        prompt_opts,
+                        &replay_ctx,
+                        false,
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|r| (r.plan.source_tokens, r.plan.segment_count()))
+                } else {
+                    None
+                };
+            if let Some((source_tokens, segment_count)) = replay {
                 files.push(BatchFilePlan {
                     source_path: path,
                     relative_path: relative,
                     output_path,
                     target_lang: effective_lang,
                     text,
-                    source_tokens: replay.plan.source_tokens,
-                    segment_count: replay.plan.segment_count(),
-                    cached_segments: replay.plan.segment_count(),
+                    source_tokens,
+                    segment_count,
+                    cached_segments: segment_count,
                     estimated_seconds: Some(0.0),
                 });
                 continue;

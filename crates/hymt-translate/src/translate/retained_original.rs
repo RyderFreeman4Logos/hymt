@@ -1,5 +1,6 @@
 //! Occurrence ownership is captured before reference normalization or segmentation.
 use super::*;
+use hymt_cache::history::TranslationSpan;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -51,10 +52,15 @@ fn reconstruct(
     plan: &TranslationPlan,
     completed: &[String],
     retained: &BTreeSet<usize>,
+    mut spans: Option<&mut Vec<TranslationSpan>>,
 ) -> Result<(String, Vec<RetainedRegion>)> {
     let Some(document) = &plan.document_plan else {
         return Ok((plan.reconstruct(completed), Vec::new()));
     };
+    // Atomic JSON can collapse several original paragraphs into one request.
+    if document.sections.len() < plan.original_paragraphs.len() {
+        spans = None;
+    }
     let parts = reconstructed_section_parts(
         document,
         &plan.segment_section_groups,
@@ -64,7 +70,26 @@ fn reconstruct(
     let mut output = String::new();
     let mut emitted = BTreeSet::new();
     let mut regions = Vec::new();
+    let mut previous = None;
     for (section, part) in document.sections.iter().zip(parts) {
+        if let (Some(spans), Some(index)) = (spans.as_deref_mut(), section.paragraph_index) {
+            let end = output.len() + part.len();
+            if previous == Some(index) {
+                if let Some(last) = spans.last_mut() {
+                    last.output_bytes.end = end;
+                }
+            } else if let Some(owner) = plan
+                .original_paragraphs
+                .get(index.saturating_sub(1))
+                .filter(|p| p.index == index)
+            {
+                spans.push(TranslationSpan {
+                    source_bytes: owner.bytes.clone(),
+                    output_bytes: output.len()..end,
+                });
+            }
+        }
+        previous = section.paragraph_index;
         if let Some(index) = section
             .paragraph_index
             .filter(|index| retained.contains(index))
@@ -95,13 +120,14 @@ fn reconstruct(
 }
 
 /// Restore original source owners only after a transport failure.
+#[cfg(test)]
 pub(super) fn finalize(
     source: &str,
     plan: &TranslationPlan,
     completed: &mut [String],
     degraded_segments: &mut Vec<usize>,
 ) -> Result<(String, Vec<RetainedRegion>)> {
-    finalize_with_notice(source, plan, completed, degraded_segments, false)
+    finalize_with_notice(source, plan, completed, degraded_segments, false, None)
 }
 
 pub(super) fn finalize_with_notice(
@@ -110,6 +136,7 @@ pub(super) fn finalize_with_notice(
     completed: &mut [String],
     degraded_segments: &mut Vec<usize>,
     append_notice: bool,
+    spans: Option<&mut Vec<TranslationSpan>>,
 ) -> Result<(String, Vec<RetainedRegion>)> {
     let retained: BTreeSet<_> = degraded_segments
         .iter()
@@ -118,7 +145,7 @@ pub(super) fn finalize_with_notice(
         })
         .collect::<Result<_>>()?;
     reset_owners(plan, completed, &retained);
-    let (mut body, mut regions) = reconstruct(source, plan, completed, &retained)?;
+    let (mut body, mut regions) = reconstruct(source, plan, completed, &retained, spans)?;
     for index in 0..plan.segment_count() {
         if owner(plan, index).is_some_and(|owner| retained.contains(&owner)) {
             degraded_segments.push(index + 1);

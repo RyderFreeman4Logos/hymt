@@ -16,3 +16,7 @@ max_output_tokens = 4096
 strict_token_budget = true
 
 # Leave sampler overrides unset to use the defaults in hy-mt3-quality.service.
+
+[cache]
+enabled = false # Set true for application segment and whole-output caches.
+reverse = false # Set true to retain original text and translation pairs locally.

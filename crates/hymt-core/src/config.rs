@@ -87,6 +87,8 @@ warn_only = true
 # Application segment and whole-output caches are opt-in.
 # This does not disable task history/timing or the service inference cache.
 enabled = false
+# Save originals privately to restore exact translations in the configured language pair.
+reverse = false
 
 [exec]
 shared_cache_path = "/usr/local/share/hymt/cache.db"
@@ -1498,6 +1500,11 @@ impl HotConfig {
         self.get_bool("cache", "enabled", false)
     }
 
+    /// Retaining originals is independent of reusing model-dependent translations.
+    pub fn reverse_cache_enabled(&self) -> bool {
+        self.get_bool("cache", "reverse", false)
+    }
+
     // ── exec ────────────────────────────────────────────────────────────────
 
     pub fn exec_shared_cache_path(&self) -> PathBuf {
@@ -2133,6 +2140,17 @@ mod tests {
             fs::write(&path, contents).unwrap();
             let config = HotConfig::from_path(&path).unwrap();
             assert_eq!(config.application_cache_enabled(), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn reverse_memory_is_independent_and_opt_in() {
+        let path = temp_config_path("reverse_memory");
+        for (settings, expected) in [("enabled = true", false), ("reverse = true", true)] {
+            fs::write(&path, format!("[cache]\n{settings}\n")).unwrap();
+            let config = HotConfig::from_path(&path).unwrap();
+            assert_eq!(config.reverse_cache_enabled(), expected);
+            assert_eq!(config.application_cache_enabled(), !expected);
         }
     }
 

@@ -1190,6 +1190,7 @@ type SegmentPlanResult = (
 );
 
 mod completeness_admission;
+pub(crate) mod memory;
 pub(crate) mod offline_replay;
 use completeness_admission::{
     approx_source_tokens, validate_exhausted_attempt, validate_provider_attempt, CheckedAttempt,
@@ -1935,11 +1936,15 @@ pub async fn translate_text(
     }
 
     ctx.config.maybe_reload()?;
+    if let Some(original) = memory::restore(ctx, text, target_lang, template) {
+        eprintln!("Reverse translation memory hit");
+        return Ok(original);
+    }
     if ctx.cache_reads_enabled() {
         if let Ok(Some(replay)) =
             offline_replay::find_replay(text, target_lang, template, opts, ctx, false)
         {
-            return replay.finish(ctx.history);
+            return replay.finish(ctx, text, template);
         }
     }
     let (config, client) = prepare_invocation(ctx).await?;
@@ -2117,8 +2122,15 @@ async fn translate_text_planned(
         .map(|(i, t)| t.ok_or_else(|| anyhow!("missing translated segment {i}")))
         .collect::<Result<_>>()?;
 
-    let (translated, retained_regions) =
-        retained_original::finalize(text, &plan, &mut completed, &mut degraded_segments)?;
+    let mut spans = Vec::new();
+    let (translated, retained_regions) = retained_original::finalize_with_notice(
+        text,
+        &plan,
+        &mut completed,
+        &mut degraded_segments,
+        false,
+        ctx.config.reverse_cache_enabled().then_some(&mut spans),
+    )?;
     degraded_segments.sort_unstable();
     degraded_segments.dedup();
     if !record_history {
@@ -2133,6 +2145,9 @@ async fn translate_text_planned(
     proof_eligible &= !degraded;
     for &index in &degraded_segments {
         cache_candidates[index - 1] = false;
+    }
+    if !degraded {
+        memory::remember(ctx, text, &translated, target_lang, template, spans);
     }
     if cache_enabled {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -2392,6 +2407,21 @@ async fn translate_text_stream_inner(
     }
 
     ctx.config.maybe_reload()?;
+    if let Some(original) = memory::restore(ctx, text, target_lang, template) {
+        eprintln!("Reverse translation memory hit");
+        for event in [
+            StreamEvent::Token(original.text.clone()),
+            StreamEvent::AllDone(original.text.clone()),
+        ] {
+            event_tx
+                .send(event)
+                .await
+                .map_err(|_| anyhow!("stream event receiver dropped"))?;
+        }
+        #[cfg(test)]
+        acknowledge_terminal_consumer_exit();
+        return Ok((original, true));
+    }
     if ctx.cache_reads_enabled() {
         if let Some(replay) =
             offline_replay::find_replay(text, target_lang, template, opts, ctx, true)
@@ -2415,7 +2445,7 @@ async fn translate_text_stream_inner(
             if event_tx.is_closed() {
                 anyhow::bail!("stream event receiver dropped");
             }
-            let outcome = replay.finish(ctx.history)?;
+            let outcome = replay.finish(ctx, text, template)?;
             terminal.send(StreamEvent::AllDone(outcome.text.clone()));
             #[cfg(test)]
             acknowledge_terminal_consumer_exit();
@@ -2428,7 +2458,9 @@ async fn translate_text_stream_inner(
                     .flatten()
                     .filter(|replay| replay.plan.segment_count() == 0)
             {
-                return replay.finish(ctx.history).map(|outcome| (outcome, false));
+                return replay
+                    .finish(ctx, text, template)
+                    .map(|outcome| (outcome, false));
             }
         }
     }
@@ -2738,12 +2770,14 @@ async fn translate_text_stream_inner(
         .map(|(i, t)| t.ok_or_else(|| anyhow!("missing translated segment {i}")))
         .collect::<Result<_>>()?;
 
+    let mut spans = Vec::new();
     let (translated, retained_regions) = retained_original::finalize_with_notice(
         text,
         &plan,
         &mut completed,
         &mut degraded_segments,
         output_mode == StreamOutputMode::Paragraph,
+        ctx.config.reverse_cache_enabled().then_some(&mut spans),
     )?;
     if let Some(stream) = paragraph_stream {
         stream.finish(&translated).await?;
@@ -2780,6 +2814,9 @@ async fn translate_text_stream_inner(
         .map_err(|_| anyhow!("stream event receiver dropped"))?;
     if output_event_tx.is_closed() {
         anyhow::bail!("stream event receiver dropped");
+    }
+    if !degraded {
+        memory::remember(ctx, text, &translated, target_lang, template, spans);
     }
     if cache_enabled {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);

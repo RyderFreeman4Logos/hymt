@@ -367,7 +367,7 @@ class CacheServer(ThreadingMixIn, HTTPServer):
         self.planning_observation = 0
         self.active_observations = 0
         self.guard_fd: int | None = None
-        self.flight_lock = threading.Lock()
+        # Share planning_lock so a refresh can retire an older flight atomically with admission.
         self.flights: dict[str, _Flight] = {}
         self.closing = False
         self.budget_lock = threading.Lock()
@@ -778,13 +778,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._headers(status, [("Content-Type", "application/json")], provenance, len(raw))
         self.wfile.write(raw)
 
+    def _cache_flag(self, name: str) -> bool:
+        return any("1" in self.headers.get_all(f"{prefix}x-hymt-cache-{name}", []) for prefix in ("", "x-bf-eh-"))
+
     def do_GET(self) -> None:
         if self.path not in {"/props", "/v1/models"}:
             self._reply(404, "UNKNOWN")
             return
         live = None
         try:
-            if self.headers.get("X-Hymt-Cache-Bypass") == "1" or self.headers.get("x-bf-eh-x-hymt-cache-bypass") == "1":
+            if self._cache_flag("bypass"):
                 # Transparent bypass does not interpret identity or update cache authority.
                 with self.server.upstream_response("GET", self.path, None, self.headers.get("Authorization"), self.budget) as response:
                     raw = _read(response, self.budget, self.server.response_limit)
@@ -811,6 +814,8 @@ class _Handler(BaseHTTPRequestHandler):
                 try:
                     self.server._observe(None, self.headers.get("Authorization"), probe, (self.path, live), observation=observation)
                 except _Unavailable:
+                    if self._cache_flag("refresh"):
+                        raise
                     record = self.server.retained(None)
                 else:
                     raise _Invalid("historical planning requires upstream unavailability")
@@ -859,9 +864,10 @@ class _Handler(BaseHTTPRequestHandler):
             payload = _load(raw)
             if not isinstance(payload, dict):
                 raise _Invalid("request must be a JSON object")
+            authorization = self.headers.get("Authorization")
+            bypass = self._cache_flag("bypass")
+            refresh = self._cache_flag("refresh")
             if self.path == "/tokenize":
-                authorization = self.headers.get("Authorization")
-                bypass = self.headers.get("X-Hymt-Cache-Bypass") == "1" or self.headers.get("x-bf-eh-x-hymt-cache-bypass") == "1"
                 canonical_token = _canonical(payload)
                 identity = None
                 token_candidate = set(payload) == {"content"} and type(payload["content"]) is str and len(raw) <= 4096
@@ -872,7 +878,7 @@ class _Handler(BaseHTTPRequestHandler):
                         try:
                             record = self.server.retained(None)
                             body = record[4]
-                            if record[3] == canonical_token and body is not None and hashlib.sha256(body).hexdigest() == record[5] and _single_token(body):
+                            if not refresh and record[3] == canonical_token and body is not None and hashlib.sha256(body).hexdigest() == record[5] and _single_token(body):
                                 self.server.admit_replay(record, None)
                                 self._reply(200, "HIT", body)
                                 return
@@ -897,8 +903,6 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
             canonical = _canonical(payload)
-            authorization = self.headers.get("Authorization")
-            bypass = self.headers.get("X-Hymt-Cache-Bypass") == "1" or self.headers.get("x-bf-eh-x-hymt-cache-bypass") == "1"
             identity = None
             epoch = None
             if bypass:
@@ -913,13 +917,19 @@ class _Handler(BaseHTTPRequestHandler):
                         raise _Invalid("planning identity changed")
                     epoch = record[0]
                     key = hashlib.sha256((identity + "\n" + str(epoch) + "\n" + canonical).encode()).hexdigest()
-                    if not fresh:
+                    if refresh:
+                        # Each refresh generates independently, even with an identical request in flight.
+                        if fresh:
+                            provenance = "MISS"
+                        else:
+                            identity = None
+                    elif not fresh:
                         hit = self.server.store.read(key, epoch, canonical, identity, self.server.request_limit, self.server.response_limit)
                         if hit is not None:
                             self.server.admit_replay(record, payload.get("model"))
                         identity = None
                     else:
-                        with self.server.flight_lock:
+                        with self.server.planning_lock:
                             flight = self.server.flights.get(key)
                             if flight is None:
                                 flight = _Flight()
@@ -985,7 +995,11 @@ class _Handler(BaseHTTPRequestHandler):
                     if self.server.observe(payload.get("model"), authorization, self.budget) == identity:
                         with self.server.planning_lock:
                             self.server.admit_replay(record, payload.get("model"))
+                            if flight is not None and self.server.flights.get(key) is not flight:
+                                raise _Invalid("generation superseded by refresh")
                             admitted = self.server.store.write(key, epoch, raw, canonical, identity, headers, response_body, self.server.request_limit, self.server.response_limit)
+                            if refresh and admitted:
+                                self.server.flights.pop(key, None)
                         if flight is not None:
                             flight.admitted = admitted
                 except (OSError, sqlite3.Error, ValueError, http.client.HTTPException, TypeError, RecursionError):
@@ -1004,8 +1018,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(502, "UNKNOWN")
         finally:
             if leader and flight is not None:
-                with self.server.flight_lock:
-                    self.server.flights.pop(key, None)
+                with self.server.planning_lock:
+                    if self.server.flights.get(key) is flight:
+                        del self.server.flights[key]
                     flight.done.set()
 
 
