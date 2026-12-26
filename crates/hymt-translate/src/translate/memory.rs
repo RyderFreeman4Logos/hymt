@@ -36,14 +36,7 @@ impl TranslationCtx<'_> {
             return guess;
         };
         if !self.client.app_cache_refresh()
-            && matches!(
-                self.history.restore_translation(text, target, other),
-                Ok(Some(_))
-            )
-            && matches!(
-                self.history.restore_translation(text, other, target),
-                Ok(None)
-            )
+            && self.history.prefer_opposite_target(text, target, other)
         {
             return other.to_owned();
         }

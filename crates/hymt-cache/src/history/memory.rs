@@ -100,6 +100,12 @@ fn layout(source: &str, output: &str, spans: &[TranslationSpan]) -> Result<[u8; 
     Ok(hash.finalize().into())
 }
 
+enum Lookup {
+    Missing,
+    Ambiguous,
+    Unique(String),
+}
+
 impl HistoryDB {
     /// Private namespace for reverse lookup only. A missing identity disables it.
     #[must_use]
@@ -185,16 +191,34 @@ impl HistoryDB {
         input_lang: &str,
         target_lang: &str,
     ) -> Result<Option<String>, CacheError> {
+        Ok(match self.lookup(text, input_lang, target_lang)? {
+            Lookup::Unique(source) => Some(source),
+            Lookup::Missing | Lookup::Ambiguous => None,
+        })
+    }
+
+    /// Only a genuine miss can justify overriding the language detector.
+    pub fn prefer_opposite_target(&self, text: &str, guess: &str, other: &str) -> bool {
+        matches!(self.lookup(text, guess, other), Ok(Lookup::Unique(_)))
+            && matches!(self.lookup(text, other, guess), Ok(Lookup::Missing))
+    }
+
+    fn lookup(
+        &self,
+        text: &str,
+        input_lang: &str,
+        target_lang: &str,
+    ) -> Result<Lookup, CacheError> {
         if self.memory_scope.trim().is_empty()
             || text.trim().is_empty()
             || input_lang.trim().is_empty()
             || input_lang == target_lang
             || target_lang.trim().is_empty()
         {
-            return Ok(None);
+            return Ok(Lookup::Missing);
         }
         let Some(mut conn) = self.connect_if_exists()? else {
-            return Ok(None);
+            return Ok(Lookup::Missing);
         };
         let tx = conn.transaction()?;
         if !tx.query_row(
@@ -202,7 +226,7 @@ impl HistoryDB {
             [],
             |r| r.get::<_, bool>(0),
         )? {
-            return Ok(None);
+            return Ok(Lookup::Missing);
         }
         // A short selection may end before its stored prefix does.
         let prefix = &text.as_bytes()[..text.len().min(PREFIX_BYTES)];
@@ -259,7 +283,7 @@ impl HistoryDB {
                 || (row.get::<_, bool>(4)? && text.strip_suffix('\n') == Some(output.as_str())))
                 && !accept(&source)
             {
-                return Ok(None);
+                return Ok(Lookup::Ambiguous);
             }
             // Assembly may change blank separators. Unindexed literal bytes must agree.
             let mut starts = HashMap::new();
@@ -283,11 +307,11 @@ impl HistoryDB {
                     continue;
                 };
                 if &output[start..dst.end] == text && !accept(&source[from..src.end]) {
-                    return Ok(None);
+                    return Ok(Lookup::Ambiguous);
                 }
             }
         }
-        Ok(result)
+        Ok(result.map_or(Lookup::Missing, Lookup::Unique))
     }
 }
 

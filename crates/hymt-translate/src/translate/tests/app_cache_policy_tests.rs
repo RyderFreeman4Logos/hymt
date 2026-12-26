@@ -1341,6 +1341,11 @@ async fn reverse_indexes_verified_forward_replays_and_treats_json_as_atomic() {
     let mixed = "标题。\nhttps://example.com/very-long-path-of-preserved-literals";
     memory::remember(&ctx, "Heading", mixed, "zh", &template, vec![]);
     assert_eq!(ctx.automatic_target(mixed, &template, "zh".into()), "en");
+    memory::remember(&ctx, "好的", "OK", "en", &template, vec![]);
+    memory::remember(&ctx, "可以", "OK", "en", &template, vec![]);
+    memory::remember(&ctx, "All right", "OK", "zh", &template, vec![]);
+    assert_eq!(ctx.automatic_target("OK", &template, "zh".into()), "zh");
+    assert!(memory::restore(&ctx, "OK", "zh", &template).is_none());
     let bypass = client.with_cache_bypass(true);
     for client in [&refresh, &bypass] {
         let special = TranslationCtx { client, ..ctx };
