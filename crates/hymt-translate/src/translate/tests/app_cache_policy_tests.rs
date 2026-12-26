@@ -13,7 +13,7 @@ async fn reverse_restores_original_and_paragraphs_before_inference() {
             "原来的标题。",
             "第一部分。",
             "最后一部分。",
-            "wrong",
+            "command translation",
             "wrong",
         ]
         .into_iter()
@@ -66,6 +66,23 @@ async fn reverse_restores_original_and_paragraphs_before_inference() {
     assert_eq!(rx.recv().await, Some(StreamEvent::Token(part.text.clone())));
     assert_eq!(rx.recv().await, Some(StreamEvent::AllDone(part.text)));
     assert_eq!(server.requests.lock().unwrap().len(), 3);
+    let cache = ExecCache::with_user_path(dir.path().join("shared.db"), dir.path().join("user.db"));
+    let command = translate_cached(
+        "echo",
+        "test",
+        "第一部分。",
+        "en",
+        &cache,
+        &opts,
+        &TranslationCtx {
+            cache_enabled: true,
+            ..ctx
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(command, "command translation");
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -1320,4 +1337,18 @@ async fn reverse_indexes_verified_forward_replays_and_treats_json_as_atomic() {
     .unwrap();
     assert_eq!(fresh.text, "new answer");
     assert_eq!(server.requests.lock().unwrap().len(), 4);
+
+    let mixed = "标题。\nhttps://example.com/very-long-path-of-preserved-literals";
+    memory::remember(&ctx, "Heading", mixed, "zh", &template, vec![]);
+    assert_eq!(ctx.automatic_target(mixed, &template, "zh".into()), "en");
+    let bypass = client.with_cache_bypass(true);
+    for client in [&refresh, &bypass] {
+        let special = TranslationCtx { client, ..ctx };
+        assert_eq!(
+            special.automatic_target(mixed, &template, "zh".into()),
+            "zh"
+        );
+    }
+    memory::remember(&ctx, "第一段。", "第一段。", "zh", &template, vec![]);
+    assert!(memory::restore(&ctx, "第一段。", "en", &template).is_none());
 }

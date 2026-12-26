@@ -1348,6 +1348,11 @@ async fn run_translate_text(
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
     };
+    let effective_lang = if explicit_target || flags.show_plan {
+        effective_lang
+    } else {
+        tctx.automatic_target(&text, template, effective_lang)
+    };
     if flags.show_plan {
         return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);
     }
@@ -1417,6 +1422,11 @@ async fn run_translate_stdin(
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
     };
+    let effective_lang = if explicit_target || flags.show_plan {
+        effective_lang
+    } else {
+        tctx.automatic_target(&text, template, effective_lang)
+    };
     if flags.show_plan {
         return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);
     }
@@ -1476,6 +1486,11 @@ async fn run_translate_path(
         segmenter: &segmenter,
         history: &history,
         cache_enabled: flags.cache.app_writes(config),
+    };
+    let effective_lang = if explicit_target || flags.show_plan {
+        effective_lang
+    } else {
+        tctx.automatic_target(&text, template, effective_lang)
     };
     if flags.show_plan {
         return report_translation_plan(&text, &effective_lang, template, opts, &tctx, flags);

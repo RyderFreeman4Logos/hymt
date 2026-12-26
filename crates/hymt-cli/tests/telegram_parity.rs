@@ -691,6 +691,9 @@ async fn telegram_cache_commands_cannot_claim_access_or_download_another_users_r
     let unauthorized = json!({"id": 43, "type": "private"});
     let owner = json!({"id": 42, "type": "private"});
     for message in [
+        json!({"chat": {"id":-444,"type":"supergroup"}, "text": "/nocache"}),
+        json!({"chat": {"id":-444,"type":"channel"}, "caption": "/refreshcache"}),
+        json!({"chat": unauthorized, "text": "/refreshcache"}),
         json!({"chat": unauthorized, "text": "/nocache /claim test-only"}),
         json!({"chat": unauthorized, "text": "/refreshcache FIRSTOWNER"}),
         json!({"chat": unauthorized, "caption": "/nocache", "document": document}),
@@ -698,6 +701,7 @@ async fn telegram_cache_commands_cannot_claim_access_or_download_another_users_r
             "reply_to_message": {"chat": owner, "from": {"id": 43}, "document": document}}),
         json!({"chat": owner, "text": "/nocache", "reply_to_message": {"chat": owner, "document": document}}),
     ] {
+        let chat_id = message["chat"]["id"].as_i64().unwrap();
         let update = serde_json::from_value(json!({"update_id": 1, "message": message})).unwrap();
         let api = FakeBot::new("FIRSTOWNER");
         handle_update(
@@ -711,6 +715,11 @@ async fn telegram_cache_commands_cannot_claim_access_or_download_another_users_r
         )
         .await
         .unwrap();
+        if chat_id < 0 {
+            assert!(api.replies().is_empty());
+        } else if chat_id == 43 {
+            assert!(api.replies()[0].1.starts_with("Unauthorized."));
+        }
         assert!(api
             .calls
             .lock()

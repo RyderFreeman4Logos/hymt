@@ -28,6 +28,29 @@ fn direction(
     }
 }
 
+impl TranslationCtx<'_> {
+    /// An exact translation can contain mostly literal code, which defeats character ratios.
+    /// Never override an explicit language, a bypass or a regeneration.
+    pub fn automatic_target(&self, text: &str, template: &TemplateType, guess: String) -> String {
+        let Some((other, target)) = direction(self, &guess, template) else {
+            return guess;
+        };
+        if !self.client.app_cache_refresh()
+            && matches!(
+                self.history.restore_translation(text, target, other),
+                Ok(Some(_))
+            )
+            && matches!(
+                self.history.restore_translation(text, other, target),
+                Ok(None)
+            )
+        {
+            return other.to_owned();
+        }
+        guess
+    }
+}
+
 pub(crate) fn restore(
     ctx: &TranslationCtx<'_>,
     text: &str,
@@ -70,9 +93,6 @@ pub(super) fn remember(
     let Some((input, target)) = direction(ctx, target, template) else {
         return;
     };
-    if source == output {
-        return;
-    }
     // Keep original separators between selected paragraphs, excluding the final line break.
     spans.retain_mut(|span| {
         let src = &mut span.source_bytes;

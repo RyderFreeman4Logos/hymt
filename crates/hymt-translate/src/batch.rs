@@ -193,6 +193,18 @@ pub async fn build_batch_plan(
             )
         };
 
+        let replay_ctx = TranslationCtx {
+            config: &snapshot,
+            client,
+            segmenter,
+            history,
+            cache_enabled: application_cache_enabled,
+        };
+        let effective_lang = if explicit_target || opts.no_cache {
+            effective_lang
+        } else {
+            replay_ctx.automatic_target(&text, template, effective_lang)
+        };
         let effective_lang = language_spec_for_profile(&effective_lang, snapshot.model_profile()?)?
             .canonical_code
             .to_owned();
@@ -216,13 +228,6 @@ pub async fn build_batch_plan(
         let output_path = build_output_path(&path, &root, None, output_dir, suffix);
 
         if !opts.no_cache && !client.app_cache_refresh() {
-            let replay_ctx = TranslationCtx {
-                config: &snapshot,
-                client,
-                segmenter,
-                history,
-                cache_enabled: application_cache_enabled,
-            };
             let replay =
                 if crate::translate::memory::restore(&replay_ctx, &text, &effective_lang, template)
                     .is_some()

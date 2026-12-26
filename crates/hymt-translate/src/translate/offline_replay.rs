@@ -198,7 +198,7 @@ impl Replay {
         source: &str,
         output: &str,
     ) -> Option<Vec<hymt_cache::history::TranslationSpan>> {
-        if !ctx.config.reverse_cache_enabled() || self.plan.original_paragraphs.len() < 2 {
+        if !ctx.config.reverse_cache_enabled() || self.plan.original_paragraphs.is_empty() {
             return None;
         }
         let scope = SegmentCacheScope {
@@ -255,14 +255,16 @@ impl Replay {
         self.record.inference_fingerprint =
             format!("historical-replay:{}", self.record.inference_fingerprint);
         self.record.output_text = Some(output.clone());
-        memory::remember(
-            ctx,
-            source,
-            &output,
-            &self.record.target_lang,
-            template,
-            spans,
-        );
+        if self.plan.segment_count() > 0 {
+            memory::remember(
+                ctx,
+                source,
+                &output,
+                &self.record.target_lang,
+                template,
+                spans,
+            );
+        }
         if let Err(error) = ctx.history.insert_task(&self.record) {
             eprintln!("Warning: failed to record cache replay: {error}");
         }

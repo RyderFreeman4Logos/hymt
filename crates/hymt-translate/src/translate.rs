@@ -2146,7 +2146,7 @@ async fn translate_text_planned(
     for &index in &degraded_segments {
         cache_candidates[index - 1] = false;
     }
-    if !degraded {
+    if !degraded && plan.segment_count() > 0 {
         memory::remember(ctx, text, &translated, target_lang, template, spans);
     }
     if cache_enabled {
@@ -2815,7 +2815,7 @@ async fn translate_text_stream_inner(
     if output_event_tx.is_closed() {
         anyhow::bail!("stream event receiver dropped");
     }
-    if !degraded {
+    if !degraded && plan.segment_count() > 0 {
         memory::remember(ctx, text, &translated, target_lang, template, spans);
     }
     if cache_enabled {

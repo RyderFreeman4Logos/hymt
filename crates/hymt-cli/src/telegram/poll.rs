@@ -349,6 +349,9 @@ async fn publish_stream_batch<A: TelegramMessageApi>(
     }
 }
 
+const ATTACHMENT_NOTICE: &str =
+    "The full translation is too long for a message. Sending it as an attachment.";
+
 async fn deliver_stream_events<A: TelegramMessageApi>(
     api: &A,
     chat_id: i64,
@@ -387,6 +390,20 @@ async fn deliver_stream_events<A: TelegramMessageApi>(
                 }
             }
             StreamEvent::AllDone(text) => {
+                if exceeds_inline_limit(&text) {
+                    if let Some((message_id, _)) = sent_message {
+                        if api
+                            .edit_message(chat_id, message_id, ATTACHMENT_NOTICE)
+                            .await
+                            .is_err()
+                        {
+                            eprintln!(
+                                "hymt telegram: could not replace partial preview before upload"
+                            );
+                        }
+                    }
+                    break;
+                }
                 batch.replace_with_final(text);
                 publish_stream_batch(
                     api,
@@ -398,7 +415,6 @@ async fn deliver_stream_events<A: TelegramMessageApi>(
                 )
                 .await;
                 if !batch.text().is_empty()
-                    && !exceeds_inline_limit(batch.text())
                     && sent_message.as_ref().map(|(_, text)| text.as_str()) != Some(batch.text())
                 {
                     bail!("Telegram failed to deliver the complete translation");
@@ -604,6 +620,21 @@ where
         _ => ChatKind::Other,
     };
 
+    if command.is_some()
+        && authorize_chat(
+            chat_kind,
+            chat_id,
+            config.telegram_mode(),
+            &config.telegram_owners(),
+            &config.telegram_groups(),
+        ) != AuthDecision::Allowed
+    {
+        if chat_kind == ChatKind::Private {
+            api.send_message(chat_id, denial_text()).await?;
+        }
+        return Ok(());
+    }
+
     if let Some(text) = message.text {
         let incoming = IncomingTextMessage {
             chat_id,
@@ -653,6 +684,7 @@ where
                     history,
                     cache_enabled: telegram_cache_enabled(config, client),
                 };
+                let target_lang = ctx.automatic_target(&text, &TemplateType::Default, target_lang);
                 let chat_action_repeater =
                     spawn_chat_action_repeater(api.clone(), incoming.chat_id, CHAT_ACTION_TYPING);
                 let translation = translate_after_chat_action(
@@ -784,6 +816,8 @@ where
                         history,
                         cache_enabled: telegram_cache_enabled(config, client),
                     };
+                    let target_lang =
+                        ctx.automatic_target(&source, &TemplateType::Default, target_lang);
                     let outcome =
                         translate_text(&source, &target_lang, &TemplateType::Default, &opts, &ctx)
                             .await
@@ -1442,6 +1476,36 @@ mod tests {
         }
         drop(tx);
         deliver_stream_events(api, 42, rx, Duration::ZERO).await
+    }
+
+    #[tokio::test]
+    async fn overlong_stream_replaces_partial_preview_before_upload() {
+        let api = MockTelegramApi::default();
+        let tail = "x".repeat(4096);
+        deliver_mock_events(
+            &api,
+            vec![
+                StreamEvent::Token("start".into()),
+                StreamEvent::Token(tail.clone()),
+                StreamEvent::AllDone(format!("start{tail}")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            api.calls(),
+            vec![
+                TelegramCall::Send {
+                    chat_id: 42,
+                    text: "start".into()
+                },
+                TelegramCall::Edit {
+                    chat_id: 42,
+                    message_id: 777,
+                    text: ATTACHMENT_NOTICE.into()
+                },
+            ]
+        );
     }
 
     #[tokio::test]
