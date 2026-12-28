@@ -10,7 +10,7 @@ const SOURCE_HEADER: &str = "〖待翻译文本〗";
 const MAX_CONTEXT_SIDE_BYTES: usize = 192;
 const OPAQUE_URL: char = '\0';
 
-/// Return source-ordered ranges of short literal inline-link labels.
+/// Return source-ordered ranges of literal inline-link labels and italic text.
 pub(super) fn literal_label_ranges(
     source: &str,
     events: &[(Event<'_>, Range<usize>)],
@@ -19,12 +19,15 @@ pub(super) fn literal_label_ranges(
         .windows(3)
         .filter_map(|events| match events {
             [(
-                Event::Start(Tag::Link {
-                    link_type: LinkType::Inline,
-                    ..
-                }),
+                Event::Start(
+                    Tag::Link {
+                        link_type: LinkType::Inline,
+                        ..
+                    }
+                    | Tag::Emphasis,
+                ),
                 _,
-            ), (Event::Text(text), range), (Event::End(TagEnd::Link), _)]
+            ), (Event::Text(text), range), (Event::End(TagEnd::Link | TagEnd::Emphasis), _)]
                 if !text.is_empty()
                     && text.len() <= MAX_CONTEXT_SIDE_BYTES
                     && text.trim() == text.as_ref()
@@ -37,7 +40,7 @@ pub(super) fn literal_label_ranges(
         .collect()
 }
 
-/// Prepare contextual prompts for isolated literal inline-link labels in over-budget paragraphs.
+/// Prepare sentence context only for eligible literal gaps selected during the document parse.
 /// Isolated gaps are literal label ranges sorted by absolute source start and do not overlap.
 pub(super) fn link_prompts(
     source: &str,
@@ -51,32 +54,64 @@ pub(super) fn link_prompts(
     }
     let mut prose = String::new();
     let mut labels = Vec::new();
-    let mut in_paragraph = false;
+    let mut blocks = Vec::new();
+    let mut in_block = false;
+    let mut include_links = false;
     let mut opened_link = None;
-    let mut depth = 0;
     for (event, range) in Parser::new(source).into_offset_iter() {
-        match &event {
-            Event::Start(Tag::Paragraph) if depth == 0 => {
-                let first = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
-                in_paragraph = isolated_gaps
-                    .get(first)
-                    .is_some_and(|(gap, _)| gap.end <= range.end)
-                    && eligible_paragraph(&source[range])?;
-            }
-            Event::End(TagEnd::Paragraph) if in_paragraph => {
-                if !labels.is_empty() {
-                    add_sentence_prompts(source, &prose, &mut labels, &mut prompts);
+        // Tight list items can have direct text before and after a nested block.
+        // A rule or block boundary always ends the current sentence context.
+        let boundary = match &event {
+            Event::Start(tag) => Some(tag.to_end()),
+            Event::End(tag) => Some(*tag),
+            _ => None,
+        };
+        if matches!(
+            boundary,
+            Some(
+                TagEnd::Paragraph
+                    | TagEnd::Heading(_)
+                    | TagEnd::Item
+                    | TagEnd::List(_)
+                    | TagEnd::BlockQuote(_)
+                    | TagEnd::CodeBlock
+                    | TagEnd::HtmlBlock
+            )
+        ) || matches!(event, Event::Rule)
+        {
+            add_sentence_prompts(source, &prose, &mut labels, &mut prompts);
+            prose.clear();
+            match &event {
+                Event::Start(tag) => {
+                    blocks.push(in_block);
+                    let first = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
+                    in_block = matches!(tag, Tag::Paragraph | Tag::Heading { .. } | Tag::Item)
+                        && isolated_gaps
+                            .get(first)
+                            .is_some_and(|(gap, _)| gap.end <= range.end)
+                        && (!matches!(tag, Tag::Paragraph) || !source[range.clone()].contains('|'));
+                    include_links = in_block
+                        && blocks.len() == 1
+                        && matches!(tag, Tag::Paragraph)
+                        && eligible_paragraph(&source[range])?;
                 }
-                prose.clear();
-                in_paragraph = false;
+                Event::End(_) => {
+                    in_block = blocks.pop().unwrap_or(false);
+                    include_links = false;
+                }
+                _ => {}
             }
+            opened_link = None;
+            continue;
+        }
+        match &event {
             Event::Text(_)
-                if in_paragraph
+                if in_block
                     && matches!(opened_link, Some(LinkType::Autolink | LinkType::Email)) =>
             {
                 prose.push(' ');
             }
-            Event::Text(text) if in_paragraph => {
+            Event::Text(text) if in_block => {
                 let first_url = source_urls.partition_point(|url| url.end <= range.start);
                 let mut urls = source_urls[first_url..]
                     .iter()
@@ -101,7 +136,7 @@ pub(super) fn link_prompts(
                 }
                 let start = prose.len();
                 prose.push_str(text);
-                if opened_link == Some(LinkType::Inline) {
+                if opened_link.is_none() || include_links {
                     let index = isolated_gaps.partition_point(|(gap, _)| gap.start < range.start);
                     if let Some((_, section)) =
                         isolated_gaps.get(index).filter(|(gap, _)| *gap == range)
@@ -111,15 +146,10 @@ pub(super) fn link_prompts(
                 }
             }
             Event::Code(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak
-                if in_paragraph =>
+                if in_block =>
             {
                 prose.push(' ');
             }
-            _ => {}
-        }
-        match &event {
-            Event::Start(_) => depth += 1,
-            Event::End(_) => depth -= 1,
             _ => {}
         }
         opened_link = match event {
@@ -186,6 +216,42 @@ mod tests {
             .collect();
         let urls = hymt_core::completeness::preserved_url_ranges(source);
         link_prompts(source, &urls, &gaps, |_| Ok(true)).unwrap()
+    }
+
+    #[test]
+    fn tight_list_italics_do_not_cross_block_boundaries() {
+        let source =
+            "- Battery *charge*\n  ***\n  Criminal *charge*\n- # Heading\n  Shipping *charge*";
+        let prompts = projected_prompts(source);
+        assert_eq!(prompts.len(), 3);
+        for word in ["Battery", "Criminal", "Shipping"] {
+            let index = source.find(word).unwrap() + word.len() + 2;
+            assert_eq!(
+                prompts[&index].lines().nth(1).unwrap(),
+                format!("{word} {MASK}")
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_italics_stay_within_their_own_block() {
+        let source = "# Criminal *charge*\n\n> Battery *charge*\n\n- Shipping *charge*\n- Admission _charge_\n\nA $10 *charge* [fee](/fee).";
+        let events: Vec<_> = Parser::new(source).into_offset_iter().collect();
+        let gaps: Vec<_> = literal_label_ranges(source, &events)
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| (range, index))
+            .collect();
+        let prompts = link_prompts(source, &[], &gaps, |_| Ok(false)).unwrap();
+        assert_eq!(prompts.len(), 5);
+        for (index, context) in ["Criminal", "Battery", "Shipping", "Admission", "A $10"]
+            .into_iter()
+            .enumerate()
+        {
+            let line = prompts[&index].lines().nth(1).unwrap();
+            let suffix = if index == 4 { " fee." } else { "" };
+            assert_eq!(line, format!("{context} {MASK}{suffix}"));
+        }
     }
 
     #[test]

@@ -209,6 +209,63 @@ fn literal_numeric_citation_ranges(text: &str) -> Vec<Range<usize>> {
     citations
 }
 
+/// Let the normal sentence packer handle long prose when the only protected
+/// bytes are paired italics. A split inside a sentence or emphasis span, or
+/// another split at final request fitting, would lose the context again.
+fn can_pack_italics(
+    text: &str,
+    ranges: &[Range<usize>],
+    max_tokens: usize,
+    budget: &FinalRequestBudgetOptions<'_>,
+) -> Result<bool> {
+    if ranges.is_empty()
+        || !ranges
+            .iter()
+            .all(|r| matches!(text[r.clone()].trim(), "*" | "_"))
+        || !is_coherent_inline_paragraph(text)
+        || budget.segmenter.count_tokens(text) <= max_tokens
+    {
+        return Ok(false);
+    }
+
+    let mut spans = Parser::new(text)
+        .into_offset_iter()
+        .filter_map(|(event, span)| matches!(event, Event::Start(Tag::Emphasis)).then_some(span));
+    // Literal underscores, stray stars and clipped wrappers stay source-owned.
+    for pair in ranges.chunks(2) {
+        let ([left, right], Some(span)) = (pair, spans.next()) else {
+            return Ok(false);
+        };
+        if span.start + 1 != left.end || span.end != right.start + 1 {
+            return Ok(false);
+        }
+    }
+    if spans.next().is_some() {
+        return Ok(false);
+    }
+    let mut sentences = hymt_segment::split_sentences(text).into_iter();
+    let mut end = 0;
+    let mut boundary = 0;
+    let Ok(parts) = budget.segmenter.segment(text, max_tokens) else {
+        // The ordinary path may still copy a delimiter or space that cannot fit.
+        return Ok(false);
+    };
+    for part in parts {
+        end += part.len();
+        while boundary < end {
+            let Some(sentence) = sentences.next() else {
+                return Ok(false);
+            };
+            boundary += sentence.len();
+        }
+        let before = ranges.partition_point(|r| r.end <= end);
+        if boundary != end || !before.is_multiple_of(2) || !budget.fits_request(&part)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Split source-owned Markdown syntax from translatable prose. A whole-paragraph
 /// request may also keep its syntax source-owned if the prose remains one request.
 pub(super) fn split_oversized_protected_blocks(
@@ -268,6 +325,13 @@ pub(super) fn split_oversized_protected_blocks(
                 continue;
             }
             coherent_sections.remove(&owner);
+        }
+
+        if let Some(budget) = wrapped_body_budget {
+            if can_pack_italics(&section.text, &structural_ranges, max_tokens, budget)? {
+                split_sections.push(section);
+                continue;
+            }
         }
 
         let oversized_ranges: Vec<_> = protected_markdown_block_ranges(&section.text)
