@@ -88,8 +88,7 @@ pub(super) fn link_prompts(
                     in_block = matches!(tag, Tag::Paragraph | Tag::Heading { .. } | Tag::Item)
                         && isolated_gaps
                             .get(first)
-                            .is_some_and(|(gap, _)| gap.end <= range.end)
-                        && (!matches!(tag, Tag::Paragraph) || !source[range.clone()].contains('|'));
+                            .is_some_and(|(gap, _)| gap.end <= range.end);
                     include_links = in_block
                         && blocks.len() == 1
                         && matches!(tag, Tag::Paragraph)
@@ -110,6 +109,13 @@ pub(super) fn link_prompts(
                     && matches!(opened_link, Some(LinkType::Autolink | LinkType::Email)) =>
             {
                 prose.push(' ');
+            }
+            // Only a literal pipe signals a possible table, not a pipe in inline code.
+            Event::Text(text)
+                if in_block && text.contains('|') && source[range.clone()] == **text =>
+            {
+                labels.clear();
+                in_block = false;
             }
             Event::Text(text) if in_block => {
                 let first_url = source_urls.partition_point(|url| url.end <= range.start);
@@ -216,6 +222,16 @@ mod tests {
             .collect();
         let urls = hymt_core::completeness::preserved_url_ranges(source);
         link_prompts(source, &urls, &gaps, |_| Ok(true)).unwrap()
+    }
+
+    #[test]
+    fn inline_code_pipes_do_not_hide_italic_context() {
+        let source = "Battery *charge* beside `red|green`.\n\nBattery *fee* | Criminal *charge*.";
+        let prompts = projected_prompts(source);
+        assert_eq!(prompts.len(), 1);
+        let context = &prompts[&source.find("charge").unwrap()];
+        assert!(context.contains(&format!("Battery {MASK} beside")));
+        assert!(!context.contains("red"));
     }
 
     #[test]

@@ -125,7 +125,18 @@ fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     }
 
     let boundary_end = consume_sentence_enders(chars, index);
-    let lookahead = consume_trailing_closers(chars, boundary_end);
+    // A word can own the closing punctuation, as in "*charge.* Next".
+    let mut end = boundary_end;
+    if matches!(chars.get(end), Some('*' | '_'))
+        && chars[..index]
+            .iter()
+            .rev()
+            .take_while(|c| !c.is_whitespace())
+            .any(|c| *c == chars[end])
+    {
+        end += 1;
+    }
+    let lookahead = consume_trailing_closers(chars, end);
 
     if lookahead < chars.len()
         && boundary_end > 0
@@ -136,7 +147,7 @@ fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     }
 
     if starts_sentence_after_boundary(chars, lookahead) {
-        Some(boundary_end)
+        Some(end)
     } else {
         None
     }
@@ -199,6 +210,16 @@ fn starts_sentence_after_boundary(chars: &[char], index: usize) -> bool {
         return true;
     }
 
+    // Look through a paired marker on the next word, leaving the source intact.
+    let marker = chars[lookahead];
+    if matches!(marker, '*' | '_')
+        && chars[lookahead + 1..]
+            .iter()
+            .take_while(|c| !c.is_whitespace())
+            .any(|c| *c == marker)
+    {
+        lookahead += 1;
+    }
     let next = chars[lookahead];
     next.is_uppercase() || is_cjk_character(next)
 }

@@ -326,6 +326,21 @@ fn split_paragraphs_whitespace_between_newlines() {
 // ── sentence splitting ────────────────────────────────────────────────────────
 
 #[test]
+fn italic_words_at_sentence_boundaries() {
+    let text = "Check the *charge.* *Charge* means a fee. _Charge_ means stored energy.";
+    assert_eq!(
+        split_sentences(text),
+        [
+            "Check the *charge.*",
+            " *Charge* means a fee.",
+            " _Charge_ means stored energy."
+        ]
+    );
+    assert_eq!(split_sentences("We met Dr. *Smith* today.").len(), 1);
+    assert_eq!(split_sentences("A value. *not a sentence*.").len(), 1);
+}
+
+#[test]
 fn split_sentences_basic_english() {
     let text = "Hello world. How are you? I am fine!";
     let parts = split_sentences(text);

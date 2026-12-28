@@ -209,43 +209,44 @@ fn literal_numeric_citation_ranges(text: &str) -> Vec<Range<usize>> {
     citations
 }
 
-/// Let the normal sentence packer handle long prose when the only protected
-/// bytes are paired italics. A split inside a sentence or emphasis span, or
-/// another split at final request fitting, would lose the context again.
+/// Let the normal packer handle long prose when only italics are protected.
+/// Keep each italic sentence intact even if unrelated prose needs finer splits.
 fn can_pack_italics(
     text: &str,
     ranges: &[Range<usize>],
     max_tokens: usize,
     budget: &FinalRequestBudgetOptions<'_>,
 ) -> Result<bool> {
-    if ranges.is_empty()
-        || !ranges
-            .iter()
-            .all(|r| matches!(text[r.clone()].trim(), "*" | "_"))
+    // Adjacent italic words can share one protected range such as "* *".
+    let mut markers = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        for (offset, c) in text[range.clone()].char_indices() {
+            match c {
+                '*' | '_' => markers.push(range.start + offset),
+                c if c.is_whitespace() => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    if markers.is_empty()
         || !is_coherent_inline_paragraph(text)
         || budget.segmenter.count_tokens(text) <= max_tokens
     {
         return Ok(false);
     }
 
-    let mut spans = Parser::new(text)
-        .into_offset_iter()
-        .filter_map(|(event, span)| matches!(event, Event::Start(Tag::Emphasis)).then_some(span));
     // Literal underscores, stray stars and clipped wrappers stay source-owned.
-    for pair in ranges.chunks(2) {
-        let ([left, right], Some(span)) = (pair, spans.next()) else {
-            return Ok(false);
-        };
-        if span.start + 1 != left.end || span.end != right.start + 1 {
-            return Ok(false);
-        }
-    }
-    if spans.next().is_some() {
+    let parsed = Parser::new(text)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Start(Tag::Emphasis)))
+        .flat_map(|(_, span)| [span.start, span.end - 1]);
+    if !markers.iter().copied().eq(parsed) {
         return Ok(false);
     }
     let mut sentences = hymt_segment::split_sentences(text).into_iter();
     let mut end = 0;
     let mut boundary = 0;
+    let mut italic_sentence = false;
     let Ok(parts) = budget.segmenter.segment(text, max_tokens) else {
         // The ordinary path may still copy a delimiter or space that cannot fit.
         return Ok(false);
@@ -257,9 +258,13 @@ fn can_pack_italics(
                 return Ok(false);
             };
             boundary += sentence.len();
+            italic_sentence = sentence.contains(['*', '_']);
         }
-        let before = ranges.partition_point(|r| r.end <= end);
-        if boundary != end || !before.is_multiple_of(2) || !budget.fits_request(&part)? {
+        let before = markers.partition_point(|&marker| marker < end);
+        if (boundary != end && italic_sentence)
+            || !before.is_multiple_of(2)
+            || !budget.fits_request(&part)?
+        {
             return Ok(false);
         }
     }

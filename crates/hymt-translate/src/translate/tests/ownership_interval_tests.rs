@@ -35,7 +35,8 @@ fn oversized_italic_prose_keeps_words_in_their_sentences() {
     let segmenter = contextual_label_fixture_segmenter();
     let battery = "The meter displays the remaining *charge*.";
     let court = "The court dismissed the criminal _charge_.";
-    let source = format!("{battery} {court} ").repeat(80);
+    let adjacent = "The meter shows *net* *charge*.";
+    let source = format!("{battery} {court} {adjacent} ").repeat(80);
     let plan = plan_translation(
         &source,
         "zh",
@@ -47,7 +48,7 @@ fn oversized_italic_prose_keeps_words_in_their_sentences() {
     .unwrap();
     assert_eq!(plan.reconstruct(&plan.segments), source);
     assert!(plan.segment_count() > 1);
-    for sentence in [battery, court] {
+    for sentence in [battery, court, adjacent] {
         assert_eq!(
             plan.segments
                 .iter()
@@ -60,6 +61,30 @@ fn oversized_italic_prose_keeps_words_in_their_sentences() {
         .segments
         .iter()
         .all(|s| segmenter.count_tokens(s) <= 384));
+}
+
+#[test]
+fn plain_long_sentences_do_not_isolate_later_italics() {
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let source = format!(
+        "{}today. The battery has *charge*.",
+        "The meter recorded data ".repeat(180)
+    );
+    let plan = plan_translation(
+        &source,
+        "zh",
+        &config,
+        &contextual_label_fixture_segmenter(),
+        &TemplateType::Default,
+        &PromptOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.reconstruct(&plan.segments), source);
+    assert!(plan
+        .segments
+        .last()
+        .unwrap()
+        .ends_with("The battery has *charge*."));
 }
 
 #[test]
