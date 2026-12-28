@@ -123,7 +123,7 @@ fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     // A word can own the closing punctuation, as in "*charge.* Next".
     let mut end = boundary_end;
     if matches!(chars.get(end), Some('*' | '_'))
-        && !chars.get(end + 1).is_some_and(|c| c.is_alphanumeric())
+        && chars.get(end + 1).is_none_or(|c| c.is_whitespace())
         && chars[..index]
             .iter()
             .rev()

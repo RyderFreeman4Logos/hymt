@@ -265,12 +265,24 @@ fn pack_italic_sentences(
         return Ok(());
     }
 
-    let mut remaining = ranges.clone();
-    remaining.retain(|range| {
+    let mut remaining = Vec::new();
+    for range in ranges.iter() {
         let left = markers.partition_point(|&marker| marker < range.start);
         let right = markers.partition_point(|&marker| marker < range.end);
-        pack[left..right].contains(&false)
-    });
+        if left == right || pack[left..right].contains(&false) {
+            remaining.push(range.clone());
+            continue;
+        }
+        // A Markdown line break and a neighboring marker can share a range.
+        // Release only the marker and its ordinary horizontal padding.
+        let mut from = range.start;
+        for to in markers[left..right].iter().copied().chain([range.end]) {
+            if text[from..to].contains(['\n', '\r']) {
+                remaining.push(from..to);
+            }
+            from = to + 1;
+        }
+    }
 
     // Check the actual gaps the downstream segmenter will receive, including
     // final prompt overhead. On a clipped span or unsafe cut keep the old plan.

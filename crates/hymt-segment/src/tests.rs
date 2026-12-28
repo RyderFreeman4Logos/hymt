@@ -341,7 +341,13 @@ fn italic_words_at_sentence_boundaries() {
         let source = format!("{first} Next order.");
         assert_eq!(split_sentences(&source), [first.as_str(), " Next order."]);
     }
-    assert_eq!(split_sentences("*甲*。*乙*。"), ["*甲*。", "*乙*。"]);
+    for next in ["*乙*。", "*“乙”*。", "**乙**。"] {
+        assert_eq!(split_sentences(&format!("*甲*。{next}")), ["*甲*。", next]);
+    }
+    assert_eq!(
+        split_sentences("先用*.txt。**/*.rs 可递归匹配。"),
+        ["先用*.txt。", "**/*.rs 可递归匹配。"]
+    );
     assert_eq!(split_sentences("We met Dr. *Smith* today.").len(), 1);
     assert_eq!(split_sentences("A value. *not a sentence*.").len(), 1);
 }

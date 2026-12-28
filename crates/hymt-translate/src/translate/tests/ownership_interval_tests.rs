@@ -91,6 +91,33 @@ fn long_sentences_do_not_isolate_later_italics() {
 }
 
 #[test]
+fn packing_later_italics_preserves_a_hard_break_in_a_split_span() {
+    let source = format!(
+        "Read {}*hot  \nswap* parts.  \n*Battery* has charge.",
+        "more ".repeat(450)
+    );
+    let plan = plan_translation(
+        &source,
+        "zh",
+        &make_protected_block_config("http://127.0.0.1:9/v1"),
+        &contextual_label_fixture_segmenter(),
+        &TemplateType::Default,
+        &PromptOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.reconstruct(&plan.segments), source);
+    assert!(plan
+        .segments
+        .last()
+        .unwrap()
+        .ends_with("*Battery* has charge."));
+    let replies = vec!["X".to_owned(); plan.segments.len()];
+    let output = plan.reconstruct(&replies);
+    assert!(output.ends_with("  \nX"), "{output:?}");
+    assert!(output.contains("*X  \nX*"), "{output:?}");
+}
+
+#[test]
 fn tiny_source_cap_can_still_copy_the_italic_flanks() {
     let source = "A.\u{3000}*B* C.";
     let config = make_protected_block_config("http://127.0.0.1:9/v1");
