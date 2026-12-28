@@ -108,26 +108,22 @@ where
 fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     let ch = chars[index];
 
-    if ch == '…' {
-        return Some(consume_consecutive(chars, index, '…'));
-    }
-
-    if CJK_SENTENCE_ENDERS.contains(&ch) {
-        return Some(consume_sentence_enders(chars, index));
-    }
-
-    if !EN_SENTENCE_ENDERS.contains(&ch) {
+    let unconditional = ch == '…' || CJK_SENTENCE_ENDERS.contains(&ch);
+    if !unconditional && !EN_SENTENCE_ENDERS.contains(&ch) {
         return None;
     }
-
     if ch == '.' && is_decimal_point(chars, index) {
         return None;
     }
-
-    let boundary_end = consume_sentence_enders(chars, index);
+    let boundary_end = if ch == '…' {
+        consume_consecutive(chars, index, '…')
+    } else {
+        consume_sentence_enders(chars, index)
+    };
     // A word can own the closing punctuation, as in "*charge.* Next".
     let mut end = boundary_end;
     if matches!(chars.get(end), Some('*' | '_'))
+        && !chars.get(end + 1).is_some_and(|c| c.is_alphanumeric())
         && chars[..index]
             .iter()
             .rev()
@@ -135,6 +131,9 @@ fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
             .any(|c| *c == chars[end])
     {
         end += 1;
+    }
+    if unconditional {
+        return Some(end);
     }
     let lookahead = consume_trailing_closers(chars, end);
 

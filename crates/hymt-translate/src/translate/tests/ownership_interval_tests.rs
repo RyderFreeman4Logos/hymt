@@ -64,27 +64,30 @@ fn oversized_italic_prose_keeps_words_in_their_sentences() {
 }
 
 #[test]
-fn plain_long_sentences_do_not_isolate_later_italics() {
+fn long_sentences_do_not_isolate_later_italics() {
     let config = make_protected_block_config("http://127.0.0.1:9/v1");
-    let source = format!(
-        "{}today. The battery has *charge*.",
-        "The meter recorded data ".repeat(180)
-    );
-    let plan = plan_translation(
-        &source,
-        "zh",
-        &config,
-        &contextual_label_fixture_segmenter(),
-        &TemplateType::Default,
-        &PromptOpts::default(),
-    )
-    .unwrap();
-    assert_eq!(plan.reconstruct(&plan.segments), source);
-    assert!(plan
-        .segments
-        .last()
-        .unwrap()
-        .ends_with("The battery has *charge*."));
+    let segmenter = contextual_label_fixture_segmenter();
+    for first in ["Read the term ", "Read the *term* "] {
+        let source = format!(
+            "{first}{}today. The battery has *charge*.",
+            "and continue ".repeat(280)
+        );
+        let plan = plan_translation(
+            &source,
+            "zh",
+            &config,
+            &segmenter,
+            &TemplateType::Default,
+            &PromptOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.reconstruct(&plan.segments), source);
+        assert!(plan
+            .segments
+            .last()
+            .unwrap()
+            .ends_with("The battery has *charge*."));
+    }
 }
 
 #[test]

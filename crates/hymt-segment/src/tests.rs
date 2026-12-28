@@ -336,6 +336,12 @@ fn italic_words_at_sentence_boundaries() {
             " _Charge_ means stored energy."
         ]
     );
+    for end in ["…", "。", "！", "？", "."] {
+        let first = format!("Pay *charge{end}*");
+        let source = format!("{first} Next order.");
+        assert_eq!(split_sentences(&source), [first.as_str(), " Next order."]);
+    }
+    assert_eq!(split_sentences("*甲*。*乙*。"), ["*甲*。", "*乙*。"]);
     assert_eq!(split_sentences("We met Dr. *Smith* today.").len(), 1);
     assert_eq!(split_sentences("A value. *not a sentence*.").len(), 1);
 }
