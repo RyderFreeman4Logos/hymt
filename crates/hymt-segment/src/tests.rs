@@ -326,6 +326,33 @@ fn split_paragraphs_whitespace_between_newlines() {
 // ── sentence splitting ────────────────────────────────────────────────────────
 
 #[test]
+fn italic_words_at_sentence_boundaries() {
+    let text = "Check the *charge.* *Charge* means a fee. _Charge_ means stored energy.";
+    assert_eq!(
+        split_sentences(text),
+        [
+            "Check the *charge.*",
+            " *Charge* means a fee.",
+            " _Charge_ means stored energy."
+        ]
+    );
+    for end in ["…", "。", "！", "？", "."] {
+        let first = format!("Pay *charge{end}*");
+        let source = format!("{first} Next order.");
+        assert_eq!(split_sentences(&source), [first.as_str(), " Next order."]);
+    }
+    for next in ["*乙*。", "*“乙”*。", "**乙**。"] {
+        assert_eq!(split_sentences(&format!("*甲*。{next}")), ["*甲*。", next]);
+    }
+    assert_eq!(
+        split_sentences("先用*.txt。**/*.rs 可递归匹配。"),
+        ["先用*.txt。", "**/*.rs 可递归匹配。"]
+    );
+    assert_eq!(split_sentences("We met Dr. *Smith* today.").len(), 1);
+    assert_eq!(split_sentences("A value. *not a sentence*.").len(), 1);
+}
+
+#[test]
 fn split_sentences_basic_english() {
     let text = "Hello world. How are you? I am fine!";
     let parts = split_sentences(text);

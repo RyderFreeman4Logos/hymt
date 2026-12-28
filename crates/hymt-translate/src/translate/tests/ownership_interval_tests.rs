@@ -30,7 +30,130 @@ fn contextual_label_fixture_segmenter() -> Segmenter {
 }
 
 #[test]
-fn link_context_budget_skips_oversized_emphasis_without_a_link() {
+fn oversized_italic_prose_keeps_words_in_their_sentences() {
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let segmenter = contextual_label_fixture_segmenter();
+    let battery = "The meter displays the remaining *charge*.";
+    let court = "The court dismissed the criminal _charge_.";
+    let adjacent = "The meter shows *net* *charge*.";
+    let source = format!("{battery} {court} {adjacent} ").repeat(80);
+    let plan = plan_translation(
+        &source,
+        "zh",
+        &config,
+        &segmenter,
+        &TemplateType::Default,
+        &PromptOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.reconstruct(&plan.segments), source);
+    assert!(plan.segment_count() > 1);
+    for sentence in [battery, court, adjacent] {
+        assert_eq!(
+            plan.segments
+                .iter()
+                .map(|s| s.matches(sentence).count())
+                .sum::<usize>(),
+            80
+        );
+    }
+    assert!(plan
+        .segments
+        .iter()
+        .all(|s| segmenter.count_tokens(s) <= 384));
+}
+
+#[test]
+fn long_sentences_do_not_isolate_later_italics() {
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let segmenter = contextual_label_fixture_segmenter();
+    for first in ["Read the term ", "Read the *term* "] {
+        let source = format!(
+            "{first}{}today. The battery has *charge*.",
+            "and continue ".repeat(280)
+        );
+        let plan = plan_translation(
+            &source,
+            "zh",
+            &config,
+            &segmenter,
+            &TemplateType::Default,
+            &PromptOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.reconstruct(&plan.segments), source);
+        assert!(plan
+            .segments
+            .last()
+            .unwrap()
+            .ends_with("The battery has *charge*."));
+    }
+}
+
+#[test]
+fn packing_later_italics_preserves_a_hard_break_in_a_split_span() {
+    let source = format!(
+        "Read {}*hot  \nswap* parts.  \n*Battery* has charge.",
+        "more ".repeat(450)
+    );
+    let plan = plan_translation(
+        &source,
+        "zh",
+        &make_protected_block_config("http://127.0.0.1:9/v1"),
+        &contextual_label_fixture_segmenter(),
+        &TemplateType::Default,
+        &PromptOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.reconstruct(&plan.segments), source);
+    assert!(plan
+        .segments
+        .last()
+        .unwrap()
+        .ends_with("*Battery* has charge."));
+    let replies = vec!["X".to_owned(); plan.segments.len()];
+    let output = plan.reconstruct(&replies);
+    assert!(output.ends_with("  \nX"), "{output:?}");
+    assert!(output.contains("*X  \nX*"), "{output:?}");
+}
+
+#[test]
+fn tiny_source_cap_can_still_copy_the_italic_flanks() {
+    let source = "A.\u{3000}*B* C.";
+    let config = make_protected_block_config("http://127.0.0.1:9/v1");
+    let segmenter = Segmenter::byte_counting();
+    let opts = PromptOpts::default();
+    let budget = FinalRequestBudgetOptions {
+        target_lang: "zh",
+        template: &TemplateType::Default,
+        prompt_opts: &opts,
+        config: &config,
+        segmenter: &segmenter,
+        profile: ModelProfile::Generic,
+        input_capacity: 512,
+    };
+    let mut document = plan_document_translation(
+        source,
+        "zh",
+        effective_document_translation_policy(&opts, &config),
+    );
+    let (parts, _, groups, _) = segment_document_plan(
+        &mut document,
+        &segmenter,
+        1,
+        &mut BTreeSet::new(),
+        Some(&budget),
+    )
+    .unwrap();
+    assert_eq!(parts.concat(), "A.BC.");
+    assert_eq!(
+        reconstruct_section_groups(&document, &groups, &parts, &parts),
+        source
+    );
+}
+
+#[test]
+fn context_budget_skips_ineligible_markup() {
     let config = make_protected_block_config("http://127.0.0.1:9/v1");
     let segmenter = contextual_label_fixture_segmenter();
     let opts = PromptOpts::default();
@@ -44,7 +167,15 @@ fn link_context_budget_skips_oversized_emphasis_without_a_link() {
         input_capacity: 512,
     };
     let padding = "This sentence fills the source budget. ".repeat(40);
-    for (markup, expected) in [("**signal**", 0), ("[signal](/target)", 1)] {
+    let long_clause = "additional details ".repeat(100);
+    let long_sentence = format!("*signal* after {long_clause}");
+    for (markup, expected) in [
+        ("**signal**", 0),
+        ("[signal](/target)", 1),
+        ("*signal*", 0), // Packed as complete sentences.
+        ("_signal_ with `code`", 1),
+        (long_sentence.as_str(), 1),
+    ] {
         let source = format!("{padding}Read the latest {markup}.");
         let mut document = plan_document_translation(
             &source,
@@ -123,14 +254,28 @@ fn link_is_already_isolated_when_retry_reserve_exceeds_the_prompt_budget() {
 
 #[tokio::test]
 async fn isolated_over_budget_link_labels_get_context_without_changing_the_plan() {
+    check_isolated_context(
+        "",
+        "[charge](/battery \"Battery title\")",
+        "[charge](/appeals \"Appeals title\")",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn isolated_italic_words_get_context_and_distinct_cache_keys() {
+    check_isolated_context("`code`. ", "*charge*", "_charge_").await;
+}
+
+async fn check_isolated_context(prefix: &str, battery: &str, court: &str) {
     const CONTROL: &str = "Read [the report](/report) before **the next review**.\n";
     const FIRST: &str = "The battery meter reads the remaining 〔待翻译片段〕.";
     const SECOND: &str = "The prosecutor amended the criminal 〔待翻译片段〕.";
     const REPLY: &str = "电量";
     let padding = "This complete sentence adds source tokens for the oversize test. ".repeat(72);
     let source = format!(
-        "{padding}The battery meter reads the remaining [charge](/battery \"Battery title\").\n\n\
-         {padding}The prosecutor amended the criminal [charge](/appeals \"Appeals title\").\n\n\
+        "{prefix}{padding}The battery meter reads the remaining {battery}.\n\n\
+         {prefix}{padding}The prosecutor amended the criminal {court}.\n\n\
          {padding}Literal markers 〖待翻译文本〗, 〖背景信息〗 and 〔待翻译片段〕 are near [context](/collision).\n\n\
          {padding}The raw address https://example.test/private is near [opaque](/url-control).\n\n\
          {CONTROL}\n\n\

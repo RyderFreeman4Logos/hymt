@@ -209,6 +209,121 @@ fn literal_numeric_citation_ranges(text: &str) -> Vec<Range<usize>> {
     citations
 }
 
+/// Let the normal packer handle long prose when only italics are protected.
+/// Keep each italic sentence intact even if unrelated prose needs finer splits.
+fn pack_italic_sentences(
+    text: &str,
+    ranges: &mut Vec<Range<usize>>,
+    max_tokens: usize,
+    budget: &FinalRequestBudgetOptions<'_>,
+) -> Result<()> {
+    // Adjacent italic words can share one protected range such as "* *".
+    let mut markers = Vec::with_capacity(ranges.len());
+    for range in ranges.iter() {
+        for (offset, c) in text[range.clone()].char_indices() {
+            match c {
+                '*' | '_' => markers.push(range.start + offset),
+                c if c.is_whitespace() => {}
+                _ => return Ok(()),
+            }
+        }
+    }
+    if markers.is_empty()
+        || !is_coherent_inline_paragraph(text)
+        || budget.segmenter.count_tokens(text) <= max_tokens
+    {
+        return Ok(());
+    }
+
+    // Literal underscores, stray stars and clipped wrappers stay source-owned.
+    let parsed = Parser::new(text)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Start(Tag::Emphasis)))
+        .flat_map(|(_, span)| [span.start, span.end - 1]);
+    if !markers.iter().copied().eq(parsed) {
+        return Ok(());
+    }
+    // Only release delimiters for whole sentences. A single long sentence
+    // must not force the entire paragraph into the isolated-word fallback.
+    let mut whole = Vec::new();
+    let mut pack = vec![false; markers.len()];
+    let (mut start, mut end, mut first) = (0, 0, 0);
+    for sentence in hymt_segment::split_sentences(text) {
+        end += sentence.len();
+        let last = markers.partition_point(|&marker| marker < end);
+        if !last.is_multiple_of(2) {
+            continue; // One emphasis span can cover several sentences.
+        }
+        if first < last && budget.segmenter.count_tokens(&text[start..end]) <= max_tokens {
+            pack[first..last].fill(true);
+            whole.push(end - text[start..end].trim_start().len()..text[..end].trim_end().len());
+        }
+        start = end;
+        first = last;
+    }
+    if whole.is_empty() {
+        return Ok(());
+    }
+
+    let mut remaining = Vec::new();
+    for range in ranges.iter() {
+        let left = markers.partition_point(|&marker| marker < range.start);
+        let right = markers.partition_point(|&marker| marker < range.end);
+        if left == right || pack[left..right].contains(&false) {
+            remaining.push(range.clone());
+            continue;
+        }
+        // A Markdown line break and a neighboring marker can share a range.
+        // Release only the marker and its ordinary horizontal padding.
+        let mut from = range.start;
+        for to in markers[left..right].iter().copied().chain([range.end]) {
+            if text[from..to].contains(['\n', '\r']) {
+                remaining.push(from..to);
+            }
+            from = to + 1;
+        }
+    }
+
+    // Check the actual gaps the downstream segmenter will receive, including
+    // final prompt overhead. On a clipped span or unsafe cut keep the old plan.
+    let mut pending = whole.iter().peekable();
+    let mut cursor = 0;
+    for fixed in remaining
+        .iter()
+        .cloned()
+        .chain(std::iter::once(text.len()..text.len()))
+    {
+        if pending
+            .peek()
+            .is_some_and(|sentence| sentence.start < fixed.start)
+        {
+            let Ok(parts) = budget
+                .segmenter
+                .segment(&text[cursor..fixed.start], max_tokens)
+            else {
+                return Ok(());
+            };
+            for part in parts {
+                let end = cursor + part.len();
+                if pending.peek().is_some_and(|s| s.start < end) && !budget.fits_request(&part)? {
+                    return Ok(());
+                }
+                while let Some(sentence) = pending.next_if(|s| s.start < end) {
+                    if sentence.start < cursor || sentence.end > end {
+                        return Ok(());
+                    }
+                }
+                cursor = end;
+            }
+        }
+        cursor = fixed.end;
+    }
+    if pending.peek().is_none() {
+        *ranges = remaining;
+    }
+    Ok(())
+}
+
 /// Split source-owned Markdown syntax from translatable prose. A whole-paragraph
 /// request may also keep its syntax source-owned if the prose remains one request.
 pub(super) fn split_oversized_protected_blocks(
@@ -245,7 +360,7 @@ pub(super) fn split_oversized_protected_blocks(
     for section in std::mem::take(&mut doc_plan.sections) {
         let start = offset;
         offset += section.text.len();
-        let structural_ranges =
+        let mut structural_ranges =
             clipped_ranges(&structural_ranges, &mut structural_cursor, start..offset);
         if section.kind != SectionKind::Paragraph || !section.should_translate {
             split_sections.push(section);
@@ -268,6 +383,10 @@ pub(super) fn split_oversized_protected_blocks(
                 continue;
             }
             coherent_sections.remove(&owner);
+        }
+
+        if let Some(budget) = wrapped_body_budget {
+            pack_italic_sentences(&section.text, &mut structural_ranges, max_tokens, budget)?;
         }
 
         let oversized_ranges: Vec<_> = protected_markdown_block_ranges(&section.text)

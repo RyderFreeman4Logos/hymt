@@ -108,24 +108,34 @@ where
 fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     let ch = chars[index];
 
-    if ch == '…' {
-        return Some(consume_consecutive(chars, index, '…'));
-    }
-
-    if CJK_SENTENCE_ENDERS.contains(&ch) {
-        return Some(consume_sentence_enders(chars, index));
-    }
-
-    if !EN_SENTENCE_ENDERS.contains(&ch) {
+    let unconditional = ch == '…' || CJK_SENTENCE_ENDERS.contains(&ch);
+    if !unconditional && !EN_SENTENCE_ENDERS.contains(&ch) {
         return None;
     }
-
     if ch == '.' && is_decimal_point(chars, index) {
         return None;
     }
-
-    let boundary_end = consume_sentence_enders(chars, index);
-    let lookahead = consume_trailing_closers(chars, boundary_end);
+    let boundary_end = if ch == '…' {
+        consume_consecutive(chars, index, '…')
+    } else {
+        consume_sentence_enders(chars, index)
+    };
+    // A word can own the closing punctuation, as in "*charge.* Next".
+    let mut end = boundary_end;
+    if matches!(chars.get(end), Some('*' | '_'))
+        && chars.get(end + 1).is_none_or(|c| c.is_whitespace())
+        && chars[..index]
+            .iter()
+            .rev()
+            .take_while(|c| !c.is_whitespace())
+            .any(|c| *c == chars[end])
+    {
+        end += 1;
+    }
+    if unconditional {
+        return Some(end);
+    }
+    let lookahead = consume_trailing_closers(chars, end);
 
     if lookahead < chars.len()
         && boundary_end > 0
@@ -136,7 +146,7 @@ fn sentence_boundary_end(chars: &[char], index: usize) -> Option<usize> {
     }
 
     if starts_sentence_after_boundary(chars, lookahead) {
-        Some(boundary_end)
+        Some(end)
     } else {
         None
     }
@@ -199,6 +209,16 @@ fn starts_sentence_after_boundary(chars: &[char], index: usize) -> bool {
         return true;
     }
 
+    // Look through a paired marker on the next word, leaving the source intact.
+    let marker = chars[lookahead];
+    if matches!(marker, '*' | '_')
+        && chars[lookahead + 1..]
+            .iter()
+            .take_while(|c| !c.is_whitespace())
+            .any(|c| *c == marker)
+    {
+        lookahead += 1;
+    }
     let next = chars[lookahead];
     next.is_uppercase() || is_cjk_character(next)
 }
