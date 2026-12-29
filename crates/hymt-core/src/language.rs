@@ -3,11 +3,14 @@
 //! Language detection estimates Chinese text by paragraph and returns
 //! `None` for all other targets.
 
+use std::borrow::Cow;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::language_spec::{language_spec_or_none, normalize_language_code, LanguageFamily};
 
-/// Unicode 17 CJK-related ranges used for language detection and token estimates.
+/// Broad Unicode 17 ranges for token estimates and text boundaries.
 const CJK_RANGES: &[(u32, u32)] = &[
     (0x1100, 0x11FF), // Hangul Jamo
     // CJK Radicals Supplement through CJK Unified Ideographs Extension A.
@@ -133,7 +136,12 @@ pub fn detect_target_language(text: &str, target_lang: &str) -> Option<LanguageD
     if !is_chinese_family(target_lang) {
         return None;
     }
-    detect_sections(&split_document_sections(text))
+    detect_prose(
+        split_document_sections(text)
+            .iter()
+            .filter(|s| s.kind == SectionKind::Paragraph)
+            .map(|s| visible_prose(&s.text)),
+    )
 }
 
 /// Determines the effective target language for a document.
@@ -226,7 +234,9 @@ fn is_short_code_like_paragraph(text: &str) -> bool {
 /// detection results. Paragraphs already in `target_lang` are flagged
 /// `is_target_language = true` and `should_translate = false`.
 pub fn analyze_document_language(text: &str, target_lang: &str) -> DocumentLanguagePlan {
-    let detects_chinese = is_chinese_family(target_lang);
+    if !is_chinese_family(target_lang) {
+        return build_document_translation_plan(text, target_lang);
+    }
     let raw_sections = split_document_sections(text);
     let sections = raw_sections
         .into_iter()
@@ -234,12 +244,10 @@ pub fn analyze_document_language(text: &str, target_lang: &str) -> DocumentLangu
             if section.kind != SectionKind::Paragraph {
                 return section;
             }
-            let detection = if detects_chinese {
-                detect_sections(std::slice::from_ref(&section))
-            } else {
-                None
-            };
-            let is_target = !is_short_code_like_paragraph(&section.text)
+            let prose = visible_prose(&section.text);
+            let code_like = is_short_code_like_paragraph(&prose);
+            let detection = detect_prose([prose]);
+            let is_target = !code_like
                 && detection
                     .as_ref()
                     .map(|d| {
@@ -308,7 +316,8 @@ fn canonical_or_requested(code: &str) -> String {
         .unwrap_or_else(|_| code.trim().to_owned())
 }
 
-fn is_chinese_family(target_lang: &str) -> bool {
+/// Whether the target participates in Chinese paragraph detection.
+pub fn is_chinese_family(target_lang: &str) -> bool {
     language_spec_or_none(target_lang).is_some_and(|spec| spec.family == LanguageFamily::Chinese)
 }
 
@@ -321,25 +330,66 @@ fn is_kana_or_hangul(c: char) -> bool {
     )
 }
 
-fn detect_sections(sections: &[DocumentSection]) -> Option<LanguageDetectionResult> {
+// Only the detector sees this projection. Reconstruction and token budgets use the original.
+fn visible_prose(text: &str) -> Cow<'_, str> {
+    if !text.contains(['[', '`', '<', '*', '_', '&']) {
+        return Cow::Borrowed(text);
+    }
+    let mut prose = String::new();
+    let mut code = false;
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code = true,
+            Event::End(TagEnd::CodeBlock) => code = false,
+            Event::Text(s) if !code => prose.push_str(&s),
+            Event::SoftBreak | Event::HardBreak | Event::Code(_) => prose.push(' '),
+            _ => {}
+        }
+    }
+    Cow::Owned(prose)
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        | 0x20000..=0x2A6DF | 0x2A700..=0x2EE5F | 0x2F800..=0x2FA1F | 0x30000..=0x3347F
+    )
+}
+
+fn detect_prose<'a>(
+    paragraphs: impl IntoIterator<Item = Cow<'a, str>>,
+) -> Option<LanguageDetectionResult> {
     let mut analyzed_chars = 0usize;
     let mut target_chars = 0usize;
 
-    for section in sections {
-        if section.kind != SectionKind::Paragraph {
-            continue;
+    for prose in paragraphs {
+        let start = analyzed_chars;
+        let mut han = 0;
+        let mut other_script = false;
+        let mut prev = None;
+        let mut chars = prose.chars().peekable();
+        while let Some(c) = chars.next() {
+            analyzed_chars += usize::from(!c.is_whitespace());
+            han += usize::from(is_han(c));
+            if is_kana_or_hangul(c) {
+                // A single quoted letter can itself be the subject of Chinese prose.
+                other_script |= !matches!(
+                    (prev, chars.peek().copied()),
+                    (Some('「'), Some('」'))
+                        | (Some('『'), Some('』'))
+                        | (Some('“'), Some('”'))
+                        | (Some('"'), Some('"'))
+                );
+            }
+            prev = Some(c);
         }
-        let chunk = &section.text;
-        // Even a single kana can disambiguate a paragraph dominated by shared Han characters.
-        let may_be_chinese = !chunk.chars().any(is_kana_or_hangul);
-        for c in chunk.chars() {
-            if c.is_whitespace() {
-                continue;
-            }
-            analyzed_chars += 1;
-            if may_be_chinese && is_cjk_char(c) {
-                target_chars += 1;
-            }
+        // shortcut: shared Han alone is ambiguous, extend only with unambiguous spellings.
+        let japanese_heading = han == analyzed_chars - start
+            && ["国際", "国連", "経済", "発表", "関係", "図書", "読書"]
+                .iter()
+                .any(|word| prose.contains(word));
+        if !other_script && !japanese_heading {
+            target_chars += han;
         }
     }
 
@@ -584,6 +634,60 @@ mod tests {
             resolve_target_language("日本語です。", "en", "zh", "en", true),
             "en"
         );
+    }
+
+    #[test]
+    fn han_only_headings_use_distinctive_spellings() {
+        for (source, translate) in [
+            ("国際連合安全保障理事会活動報告", true),
+            ("経済政策発表", true),
+            ("国际联合安全保障理事会活动报告", false),
+            ("國際聯合安全保障理事會活動報告", false),
+            ("安全保障理事会", false),
+        ] {
+            let target = if translate { "zh" } else { "en" };
+            assert_eq!(
+                resolve_target_language(source, "", "zh", "en", false),
+                target,
+                "{source}"
+            );
+            assert_eq!(
+                analyze_document_language(source, "zh").sections[0].should_translate,
+                translate,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_chinese_prose_survives_quoted_letters_and_markdown() {
+        for source in [
+            "这段中文里只引用了一个日语助词「の」。",
+            "这个词在日语中写作「国際」。",
+            "韓文中的一個字『한』。",
+            "[这是一篇中文报道](https://example.org/かな)",
+            "这段中文包含 `한국어` 和图片 ![](data:image/png;base64,AAAA)。",
+        ] {
+            assert_eq!(
+                resolve_target_language(source, "", "zh", "en", false),
+                "en",
+                "{source}"
+            );
+            let plan = analyze_document_language(source, "zh-Hant");
+            assert!(!plan.sections[0].should_translate, "{source}");
+            assert_eq!(plan.sections[0].text, source);
+        }
+        for source in [
+            "宣言「日本語です」全文",
+            "安全保障理事会「の活動報告",
+            "[安全保障理事会の活動報告](https://example.org/)",
+            "！？？！ＡＢＣＤ",
+        ] {
+            assert!(
+                analyze_document_language(source, "zh").sections[0].should_translate,
+                "{source}"
+            );
+        }
     }
 
     #[test]

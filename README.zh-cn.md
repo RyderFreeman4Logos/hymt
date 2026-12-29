@@ -225,7 +225,7 @@ hymt language list --json
 
 成功响应包含 `schema_version: 1` 和当前 `profile` 标识。`list` 按注册表顺序返回 `languages`。`resolve` 返回配置中的 `primary`、`secondary` 字符串，以及选中的 `target`。每个语言条目包含规范语言代码 `code`、不带前导点的文件后缀 `file_suffix`，以及英文显示名称 `display_name`。后续翻译时可将 `target.code` 传给 `-l`。
 
-有效的 `-l` 将 `reason` 设为 `explicit`。主语言属于中文语系且 CJK 字符占比超过阈值时，选用次语言并返回 `cjk_secondary`。其余情况选用主语言并返回 `default_primary`。采用默认的 `zh` 和 `en` 时，英文输入选择中文，以中文为主的输入选择英文。自动选择时，若样本为空、过短、按段落筛选后估计的中文字符占比大于零且小于一，或主语言不属于中文语系，`uncertain` 为真。含日文假名或韩文字母的段落不计入中文字符数。只用汉字书写的文本仍可能误判。
+有效的 `-l` 将 `reason` 设为 `explicit`。主语言属于中文语系且估计的中文占比超过 60% 时，选用次语言并返回 `cjk_secondary`。其余情况选用主语言并返回 `default_primary`。采用默认的 `zh` 和 `en` 时，英文输入选择中文，以中文为主的输入选择英文。自动选择时，若样本为空、过短、按段落筛选后估计的中文字符占比大于零且小于一，或主语言不属于中文语系，`uncertain` 为真。检测器会统计可见正文中的汉字。含日文假名、韩文字母或部分日语特有写法的段落会送去翻译。成对引号中单独引用的一个字母可出现在中文段落中。遇到中日共用汉字难以辨别的情况，可使用 `-l zh --force-translate-all`。
 
 调用方应检查 `schema_version: 1`，并允许该版本增加字段。命令出错时，标准输出包含一个 JSON 对象，其中有 `schema_version` 和 `error`（包含 `code` 和 `message`）。退出状态非零，诊断写入标准错误。稳定的错误代码包括 `invalid_arguments`、`invalid_utf8`、`input_read_failed`、`config_error` 和 `unsupported_language`。
 
@@ -245,7 +245,7 @@ hymt report.md -l zh | tee report.zh.preview.md
 
 ### 混合语言文档规划
 
-对于中文系目标语言（`zh`、`zh-Hant`和`yue`），hymt会在对请求进行分块处理之前先逐段处理文档。在默认设置`[translation].language_detection = true`的情况下，如果某段不含日文假名或韩文字母、CJK字符比例超过60%，且至少包含四个经过分析的非空白字符，则该段落会被保留下来。其原始的UTF-8字节在重建过程中会保持不变；其他段落则会被发送给模型处理。
+对于中文系目标语言（`zh`、`zh-Hant`和`yue`），hymt会在对请求进行分块处理之前先逐段处理文档。在默认设置`[translation].language_detection = true`的情况下，如果某段至少有四个可见非空白字符、估计的中文占比超过 60%，且通过短代码检查，则保留该段。分析会计入 Markdown 链接的显示文字，忽略链接地址、内嵌图片数据和行内代码。重建时原样保留跳过段落的 UTF-8 字节。token 估算仍使用原始输入。
 
 Markdown标题、列表项、引文块和表格行都遵循相同的段落规则。带边框的代码块以及开头的YAML前置内容始终会被保留。那些非常简短、类似代码或含义模糊的片段会被翻译，而非直接被视为目标语言内容。对于文本、标准输入和文件输入，使用`--plan`选项时，会输出每个段落的检测元数据，包括`is_target_language`和`should_translate`字段。
 
