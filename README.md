@@ -253,7 +253,7 @@ Use `resolve` once on a complete transcript to choose a target for all its turns
 
 Successful responses contain `schema_version: 1` and the active `profile` ID. `list` returns `languages` in registry order. `resolve` returns the configured `primary` and `secondary` strings plus the selected `target`. Each language entry has a canonical `code`, a `file_suffix` without a leading dot, and an English `display_name`. Use `target.code` as the value of `-l` on subsequent translation calls.
 
-The `reason` is `explicit` for a valid `-l` override, `cjk_secondary` when a Chinese-family primary triggers the CJK threshold, or `default_primary` otherwise. With the default `zh` and `en`, English input selects Chinese and predominantly CJK input selects English. Automatic results set `uncertain` for empty or sparse samples, mixed CJK and other characters, or a primary outside the Chinese family. The heuristic counts character ranges and cannot identify source languages or distinguish Chinese, Japanese, and Korean reliably.
+The `reason` is `explicit` for a valid `-l` override, `cjk_secondary` when a Chinese-family primary triggers the CJK threshold, or `default_primary` otherwise. With the default `zh` and `en`, English input selects Chinese and predominantly Chinese input selects English. Automatic results set `uncertain` for empty or sparse samples, a Chinese character ratio strictly between zero and one after paragraph filtering, or a primary outside the Chinese family. A paragraph with Japanese kana or Korean Hangul contributes no Chinese characters to this estimate. Text written entirely in shared Han characters remains ambiguous.
 
 Consumers should check for `schema_version: 1` and tolerate added fields within that version. On a command error, stdout contains one JSON object with `schema_version` and `error` (`code` and `message`). The exit status is nonzero and stderr carries the diagnostic. Stable codes are `invalid_arguments`, `invalid_utf8`, `input_read_failed`, `config_error`, and `unsupported_language`.
 
@@ -273,7 +273,7 @@ Force concurrency for one run with `--concurrency N` (overrides `[translation].c
 
 ### Mixed-language document planning
 
-For Chinese-family targets (`zh`, `zh-Hant`, and `yue`), hymt plans a document paragraph by paragraph before it segments requests. With the default `[translation].language_detection = true`, a paragraph is preserved when its CJK-character ratio is over 60% and it has at least four analyzed non-whitespace characters. Its original UTF-8 bytes are carried through reconstruction unchanged; other paragraphs are sent to the model.
+For Chinese-family targets (`zh`, `zh-Hant`, and `yue`), hymt plans a document paragraph by paragraph before it segments requests. With the default `[translation].language_detection = true`, a paragraph is preserved when it contains no kana or Hangul, its CJK-character ratio is over 60%, and it has at least four analyzed non-whitespace characters. Its original UTF-8 bytes are carried through reconstruction unchanged; other paragraphs are sent to the model.
 
 Markdown headings, list items, blockquotes, and table rows use the same paragraph rule. Fenced code blocks and leading YAML frontmatter are always preserved. Very short, code-like, or otherwise ambiguous snippets are translated rather than classified as already-target-language. `--plan` for text, stdin, and file input prints each paragraph's detection metadata, including `is_target_language` and `should_translate`.
 

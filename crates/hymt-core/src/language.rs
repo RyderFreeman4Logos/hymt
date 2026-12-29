@@ -1,7 +1,7 @@
 //! Document language analysis and section-level translation planning.
 //!
-//! Language detection uses CJK character ratio counting, which is reliable for
-//! Chinese-family targets and returns `None` for all other targets.
+//! Language detection estimates Chinese text by paragraph and returns
+//! `None` for all other targets.
 
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +130,10 @@ impl DocumentLanguagePlan {
 /// Returns `None` when detection is unsupported for the given target.
 /// Only CJK (zh/yue) detection is available.
 pub fn detect_target_language(text: &str, target_lang: &str) -> Option<LanguageDetectionResult> {
-    detect_without_detector(text, target_lang)
+    if !is_chinese_family(target_lang) {
+        return None;
+    }
+    detect_sections(&split_document_sections(text))
 }
 
 /// Determines the effective target language for a document.
@@ -173,7 +176,7 @@ pub struct TargetLanguageResolution {
     pub target: String,
     /// Which selector determined the target.
     pub reason: TargetSelectionReason,
-    /// Detection was unavailable, sparse, or counted both CJK and other characters.
+    /// Detection was unavailable, sparse, or yielded a Chinese ratio strictly between zero and one.
     pub uncertain: bool,
 }
 
@@ -231,7 +234,11 @@ pub fn analyze_document_language(text: &str, target_lang: &str) -> DocumentLangu
             if section.kind != SectionKind::Paragraph {
                 return section;
             }
-            let detection = detect_chunk_sequence(&[section.text.clone()], detects_chinese);
+            let detection = if detects_chinese {
+                detect_sections(std::slice::from_ref(&section))
+            } else {
+                None
+            };
             let is_target = !is_short_code_like_paragraph(&section.text)
                 && detection
                     .as_ref()
@@ -305,39 +312,33 @@ fn is_chinese_family(target_lang: &str) -> bool {
     language_spec_or_none(target_lang).is_some_and(|spec| spec.family == LanguageFamily::Chinese)
 }
 
-fn detect_without_detector(text: &str, target_lang: &str) -> Option<LanguageDetectionResult> {
-    if !is_chinese_family(target_lang) {
-        return None;
-    }
-    let chunks = detection_chunks(text);
-    if chunks.is_empty() {
-        return None;
-    }
-    detect_chunk_sequence(&chunks, true)
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(c as u32,
+        0x3041..=0x3096 | 0x309D..=0x309F | 0x30A1..=0x30FA | 0x30FD..=0x30FF
+        | 0x31F0..=0x31FF | 0xFF66..=0xFF9D | 0x1AFF0..=0x1AFFF | 0x1B000..=0x1B16F
+        | 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97F | 0xAC00..=0xD7FF
+        | 0xFFA0..=0xFFDC
+    )
 }
 
-/// Runs CJK-based detection over a slice of text chunks.
-fn detect_chunk_sequence(
-    chunks: &[String],
-    detects_chinese: bool,
-) -> Option<LanguageDetectionResult> {
-    if chunks.is_empty() || !detects_chinese {
-        return None;
-    }
-
+fn detect_sections(sections: &[DocumentSection]) -> Option<LanguageDetectionResult> {
     let mut analyzed_chars = 0usize;
     let mut target_chars = 0usize;
-    let mut has_cjk = false;
 
-    for chunk in chunks {
+    for section in sections {
+        if section.kind != SectionKind::Paragraph {
+            continue;
+        }
+        let chunk = &section.text;
+        // Even a single kana can disambiguate a paragraph dominated by shared Han characters.
+        let may_be_chinese = !chunk.chars().any(is_kana_or_hangul);
         for c in chunk.chars() {
             if c.is_whitespace() {
                 continue;
             }
             analyzed_chars += 1;
-            if is_cjk_char(c) {
+            if may_be_chinese && is_cjk_char(c) {
                 target_chars += 1;
-                has_cjk = true;
             }
         }
     }
@@ -347,29 +348,13 @@ fn detect_chunk_sequence(
     }
 
     let target_ratio = target_chars as f64 / analyzed_chars as f64;
-    let detected_lang = if has_cjk { Some("zh".to_owned()) } else { None };
+    let detected_lang = (target_chars > 0).then(|| "zh".to_owned());
 
     Some(LanguageDetectionResult {
         target_ratio,
         detected_lang,
         analyzed_chars,
     })
-}
-
-/// Splits `text` into paragraph-sized chunks on double-newlines.
-fn detection_chunks(text: &str) -> Vec<String> {
-    let mut chunks: Vec<String> = text
-        .split("\n\n")
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if chunks.is_empty() {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            chunks.push(trimmed.to_owned());
-        }
-    }
-    chunks
 }
 
 /// Splits a document into paragraphs, separators, and code blocks.
@@ -573,6 +558,56 @@ mod tests {
         let zh_text = "这段文字主要是中文，用于测试语言路由功能。中文内容非常多。";
         let lang = resolve_target_language(zh_text, "en", "zh", "en", false);
         assert_eq!(lang, "en");
+    }
+
+    #[test]
+    fn kana_and_hangul_are_not_already_chinese() {
+        for source in [
+            "国際機関の設立計画について説明します。",
+            "国際連合安全保障理事会の活動報告",
+            "ﾃｽﾄ用文章",
+            "한국어 문단입니다.",
+        ] {
+            assert_eq!(resolve_target_language(source, "", "zh", "en", false), "zh");
+            let mixed =
+                format!("![img](data:image/png;base64,AAA)\n\n{source}\n\n这段话已经是中文。");
+            let plan = analyze_document_language(&mixed, "zh");
+            let decisions: Vec<_> = plan
+                .sections
+                .iter()
+                .filter(|s| s.kind == SectionKind::Paragraph)
+                .map(|s| s.should_translate)
+                .collect();
+            assert_eq!(decisions, [true, true, false]);
+        }
+        assert_eq!(
+            resolve_target_language("日本語です。", "en", "zh", "en", true),
+            "en"
+        );
+    }
+
+    #[test]
+    fn script_evidence_stops_at_document_section_boundaries() {
+        let chinese = "这段文字全部使用中文书写，应该被自动翻译为英文。";
+        let japanese = "国際機関の設立計画について説明します。";
+        for source in [
+            format!("{chinese}\r\n\r\n日本語です。"),
+            format!("{chinese}\n \t\n한국어"),
+            format!("{chinese}\n~~~\n{japanese}\n~~~"),
+            format!("---\ntitle: {japanese}\n---\n{chinese}"),
+        ] {
+            assert_eq!(
+                resolve_target_language(&source, "", "zh", "en", false),
+                "en"
+            );
+        }
+        let code = format!("~~~\n{}\n~~~", chinese.repeat(4));
+        assert!(detect_target_language(&code, "zh").is_none());
+        let source = format!("{code}\n{japanese}");
+        assert_eq!(
+            resolve_target_language(&source, "", "zh", "en", false),
+            "zh"
+        );
     }
 
     #[test]
