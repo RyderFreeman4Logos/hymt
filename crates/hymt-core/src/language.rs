@@ -332,7 +332,7 @@ fn is_kana_or_hangul(c: char) -> bool {
 
 // Only the detector sees this projection. Reconstruction and token budgets use the original.
 fn visible_prose(text: &str) -> Cow<'_, str> {
-    if !text.contains(['[', '`', '<', '*', '_', '&']) {
+    if !text.contains(['[', '`', '<', '*', '_', '&', '#']) {
         return Cow::Borrowed(text);
     }
     let mut prose = String::new();
@@ -363,14 +363,20 @@ fn detect_prose<'a>(
     let mut target_chars = 0usize;
 
     for prose in paragraphs {
-        let start = analyzed_chars;
+        let mut heading = true;
         let mut han = 0;
         let mut other_script = false;
         let mut prev = None;
         let mut chars = prose.chars().peekable();
         while let Some(c) = chars.next() {
             analyzed_chars += usize::from(!c.is_whitespace());
-            han += usize::from(is_han(c));
+            if is_han(c) {
+                han += 1;
+            } else if !c.is_whitespace() && !c.is_numeric() && !"()（）:：.。、，,・-—".contains(c)
+            {
+                // Keep quoted Japanese examples in otherwise Chinese prose out of this rule.
+                heading = false;
+            }
             if is_kana_or_hangul(c) {
                 // A single quoted letter can itself be the subject of Chinese prose.
                 other_script |= !matches!(
@@ -384,7 +390,7 @@ fn detect_prose<'a>(
             prev = Some(c);
         }
         // shortcut: shared Han alone is ambiguous, extend only with unambiguous spellings.
-        let japanese_heading = han == analyzed_chars - start
+        let japanese_heading = heading
             && ["国際", "国連", "経済", "発表", "関係", "図書", "読書"]
                 .iter()
                 .any(|word| prose.contains(word));
@@ -641,6 +647,11 @@ mod tests {
         for (source, translate) in [
             ("国際連合安全保障理事会活動報告", true),
             ("経済政策発表", true),
+            ("# 経済政策発表", true),
+            ("[経済政策発表](https://example.org/)（速報）", true),
+            ("[第2回経済政策発表](https://example.org/)。", true),
+            ("## 第２回 経済政策発表（速報）", true),
+            ("这段中文引用了「経済」。", false),
             ("国际联合安全保障理事会活动报告", false),
             ("國際聯合安全保障理事會活動報告", false),
             ("安全保障理事会", false),
