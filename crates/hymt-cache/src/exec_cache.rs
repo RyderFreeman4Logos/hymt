@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use hymt_core::completeness::OUTPUT_ADMISSION_VERSION;
-use hymt_core::language::DocumentTranslationPolicy;
+use hymt_core::language::{is_chinese_family, DocumentTranslationPolicy};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
@@ -192,7 +192,7 @@ pub fn build_key(
     target_lang: &str,
     document_policy: DocumentTranslationPolicy,
 ) -> ExecCacheKey {
-    let document_policy = document_policy_key(document_policy);
+    let document_policy = document_policy_key(document_policy, target_lang);
     ExecCacheKey {
         command: command.to_owned(),
         subcommand: subcommand.to_owned(),
@@ -202,9 +202,14 @@ pub fn build_key(
     }
 }
 
-fn document_policy_key(policy: DocumentTranslationPolicy) -> &'static str {
+fn document_policy_key(policy: DocumentTranslationPolicy, target_lang: &str) -> &'static str {
     match policy {
         DocumentTranslationPolicy::TranslateAll => "translate_all",
+        DocumentTranslationPolicy::SkipHighConfidenceTargetParagraphs
+            if is_chinese_family(target_lang) =>
+        {
+            "skip_high_confidence_target_paragraphs_v2"
+        }
         DocumentTranslationPolicy::SkipHighConfidenceTargetParagraphs => {
             "skip_high_confidence_target_paragraphs"
         }
@@ -325,11 +330,33 @@ mod tests {
     }
 
     #[test]
+    fn chinese_skip_policy_excludes_results_from_the_broad_cjk_detector() {
+        let old = "skip_high_confidence_target_paragraphs";
+        let source = "理事会の活動報告";
+        let previous = hash_text_with_document_policy(source, old);
+        for target in ["zh", "zh_tw", "yue", "en"] {
+            let key = build_key("cmd", "", source, target, DEFAULT_DOCUMENT_POLICY);
+            assert_eq!(key.output_hash == previous, target == "en");
+        }
+        let all = build_key(
+            "cmd",
+            "",
+            source,
+            "zh",
+            DocumentTranslationPolicy::TranslateAll,
+        );
+        assert_eq!(
+            all.output_hash,
+            hash_text_with_document_policy(source, "translate_all")
+        );
+    }
+
+    #[test]
     fn legacy_output_hash_cannot_replay_a_prefix() {
         let tmp = TempDir::new().unwrap();
         let cache = make_cache(&tmp);
         let source = "source text";
-        let policy = document_policy_key(DEFAULT_DOCUMENT_POLICY);
+        let policy = document_policy_key(DEFAULT_DOCUMENT_POLICY, "zh");
         let mut legacy = Sha256::new();
         legacy.update(policy.as_bytes());
         legacy.update([0]);

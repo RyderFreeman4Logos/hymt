@@ -820,6 +820,7 @@ async fn readme_hook_success_and_guards_preserve_git_state() {
     let output = fixture.run(true, &[("FIXTURE_ENGLISH_DIRTY", "1")]).await;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fixture.translated(), 1);
+    assert!(!fixture.events().contains("group-kill\n"));
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("translated-source.md")).unwrap(),
         SOURCE
@@ -1579,6 +1580,7 @@ async fn readme_hook_retains_runtime_when_group_settlement_is_unconfirmed() {
         )
         .await;
     assert_eq!(result.status.code(), Some(143), "{result:?}");
+    assert!(fixture.events().contains("translation-cancel\n"));
     assert!(fixture.events().contains("group-kill\n"));
     assert!(!fixture.events().contains("unsafe-group-signal\n"));
     assert!(String::from_utf8_lossy(&result.stderr).contains("settlement unconfirmed"));

@@ -434,6 +434,29 @@ fn request_batch(fixture: &Fixture, start: usize) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn telegram_translates_japanese_around_inline_images() {
+    let fixture = Fixture::new();
+    let home = fixture.configure();
+    let japanese = "FIRSTOWNER 国際機関の設立計画について説明します。";
+    let image = format!("![](data:image/png;base64,{})", "AAAA".repeat(1100));
+    let source = format!("{japanese}\n\n{image}\n\n原有中文保持不变。");
+    let (result, api) = bot(&home, &source, Some("example.md")).await;
+    assert!(result.is_ok(), "{result:?}");
+    let requests = fixture.records("upstream.jsonl");
+    assert_eq!(requests.len(), 1);
+    let prompt = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.ends_with(japanese));
+    assert!(!prompt.contains("base64"));
+    assert_eq!(
+        api.replies(),
+        [(
+            "document:example.zh-cn.md".into(),
+            source.replace(japanese, "FIRSTRESULT")
+        )]
+    );
+}
+
+#[tokio::test]
 async fn cli_and_telegram_document_share_requests_cache_and_output() {
     let _ = telegram::run_telegram_bot;
     for bot_first in [true, false] {

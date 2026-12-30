@@ -210,7 +210,12 @@ run_readme_consumer() {
       kill -0 "$worker" 2>/dev/null || break
     done
     printf "%s\n" "$status" > "$status_file"
-    while [ ! -e "${status_file}.release" ]; do /usr/bin/sleep 0.05; done
+    # An external sleep would itself keep the group live and prevent release.
+    # Hold both ends of an empty pipe so the shell can wait without a child.
+    exec {pause_fd}<> <(:) || exit 1
+    while [ ! -e "${status_file}.release" ]; do
+      read -r -t 0.05 -u "$pause_fd" _ || :
+    done
 
 README_CONSUMER
   /usr/bin/setsid -- /usr/bin/bash -c "${consumer_script}" readme-consumer "${readme_consumer_status_file}" "$@" &
